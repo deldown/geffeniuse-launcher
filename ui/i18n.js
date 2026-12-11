@@ -5,7 +5,7 @@
 // files never bring their own regular expressions: patterns are { "<regex source from en.js>": "template with $1 …" }.
 // See CONTRIBUTING.md for adding a language.
 let LANG = "de";
-const LANGUAGES = [["de", "Deutsch"], ["en", "English"]];
+const LANGUAGES = [["de", "Deutsch"], ["en", "English"], ["fr", "Français"]];
 const LOCALES = Object.create(null);
 const LOCALE_CODE = /^[a-z]{2}(-[A-Z]{2})?$/;
 
