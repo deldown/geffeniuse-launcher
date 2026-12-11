@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// UI languages: "de" is the source, "en" ships as ui/locales/en.js, every other code needs ui/locales/<code>.json.
-pub const LANGUAGES: [&str; 2] = ["de", "en"];
+pub const LANGUAGES: [&str; 3] = ["de", "en", "ru"];
 
 pub const SEASONS: [&str; 10] = ["auto", "off", "halloween", "christmas", "newyear", "spring", "summer", "autumn", "winter", "none"];
 
