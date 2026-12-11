@@ -21,8 +21,11 @@ async function renderSetup(first = false) {
   let body;
   if (step === 0) {
     body = [h("h1", null, "Willkommen bei Geffeniuse Launcher"), h("p", { class: "dim" }, "Wähle deine Sprache"),
-      h("div", { class: "langs" }, LANGUAGES.map(([code, label]) =>
-        h("button", { class: "lang", "aria-pressed": String(s.language === code), onclick: async () => { await saveSettings({ language: code }); renderNav(); renderSetup(); } }, label))),
+      LANGUAGES.length > 4
+        ? h("select", { "aria-label": "Sprache", onchange: async (e) => { await saveSettings({ language: e.target.value }); renderNav(); renderSetup(); } },
+            LANGUAGES.map(([code, label]) => h("option", { value: code, selected: (s.language || "de") === code }, label)))
+        : h("div", { class: "langs" }, LANGUAGES.map(([code, label]) =>
+            h("button", { class: "lang", "aria-pressed": String(s.language === code), onclick: async () => { await saveSettings({ language: code }); renderNav(); renderSetup(); } }, label))),
       h("p", { class: "small dim" }, "Du kannst das später in den Optionen ändern.")];
   } else if (step === 1) {
     body = [h("h1", null, "Wähle dein Aussehen"),
