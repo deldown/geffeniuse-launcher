@@ -103,8 +103,11 @@ async function viewSettings(v) {
           h("div", { class: "swatches" }, colors.map(([k, label, bg]) => h("button", { title: label, "aria-label": label, "aria-pressed": String((s.color || "auto") === k), style: `background:${bg}`, onclick: async () => { await saveSettings({ color: k }); applyTheme(); render(); } }))),
           h("div", { class: "small dim" }, "Die Landschaft folgt dem Datum. Automatisch ist Blau, zu Halloween, Weihnachten und Silvester mit passenden Farben.")),
         h("div", { class: "field", style: "margin-top:10px" }, h("span", null, "Sprache"),
-          h("div", { class: "seg" }, LANGUAGES.map(([code, label]) =>
-            h("button", { "aria-pressed": String((s.language || "de") === code), onclick: async () => { await saveSettings({ language: code }); renderNav(); render(); } }, label)))),
+          LANGUAGES.length > 4
+            ? h("select", { "aria-label": "Sprache", onchange: async (e) => { await saveSettings({ language: e.target.value }); renderNav(); render(); } },
+                LANGUAGES.map(([code, label]) => h("option", { value: code, selected: (s.language || "de") === code }, label)))
+            : h("div", { class: "seg" }, LANGUAGES.map(([code, label]) =>
+                h("button", { "aria-pressed": String((s.language || "de") === code), onclick: async () => { await saveSettings({ language: code }); renderNav(); render(); } }, label)))),
         ...[["scene", "Landschaft in den Bannern"], ["seasonal", "Jahreszeiten und Events (Halloween, Weihnachten, Silvester …)"], ["effects", "Bewegte Effekte (Schnee, Feuerwerk, Blitze)"], ["skin_figure", "3D-Figur auf der Startseite"], ["show_playtime", "Spielzeit anzeigen"]]
           .map(([key, label]) => h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: s[key] !== false, onchange: async (e) => { await saveSettings({ [key]: e.target.checked }); applyTheme(); render(); } }), h("span", null, label))),
         h("div", { class: "field" }, h("span", null, "Versionsauswahl bei „Neues Modpack“"),
