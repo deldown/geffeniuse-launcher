@@ -20,6 +20,12 @@ Download: [geffeniuse.de](https://geffeniuse.de/launcher.html)
 
 Data lives in `~/.local/share/geffeniuse`.
 
+## Screenshots
+
+| Home | Library | Discover |
+|---|---|---|
+| ![Home](assets/screenshots/home.webp) | ![Library](assets/screenshots/library.webp) | ![Discover](assets/screenshots/discover.webp) |
+
 ## What the launcher connects to
 
 Only what a feature needs, each time you use it: Microsoft/Xbox/Mojang (sign-in, skin, game files, version list), Modrinth, CurseForge (through `api-geffeniuse.deldown.de` unless you use your own key or switch it off), the loader servers of Fabric, Quilt, Forge and NeoForge, Mojang's launcher feed for version pictures (switchable), and the update server at OVH (Germany). Every one of them sees your IP address.
