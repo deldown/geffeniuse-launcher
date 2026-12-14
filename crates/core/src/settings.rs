@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// UI languages: "de" is the source, "en" ships as ui/locales/en.js, every other code needs ui/locales/<code>.json.
-pub const LANGUAGES: [&str; 2] = ["de", "en"];
+pub const LANGUAGES: [&str; 3] = ["de", "en", "pt-BR"];
 
 pub const SEASONS: [&str; 10] = ["auto", "off", "halloween", "christmas", "newyear", "spring", "summer", "autumn", "winter", "none"];
 
@@ -17,7 +17,7 @@ pub struct Settings {
     pub color: String,
     /// Seasonal scenery: "auto" follows the calendar, "off" keeps the plain scenes, or a fixed theme name.
     pub season: String,
-    /// UI language: "de" or "en".
+    /// UI language code from LANGUAGES.
     pub language: String,
     /// The first-start setup has been completed or skipped.
     pub setup_done: bool,
