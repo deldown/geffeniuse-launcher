@@ -1,6 +1,6 @@
 [package]
 name = "geffeniuse-core"
-version = "0.17.15"
+version = "0.17.16"
 edition = "2021"
 license = "MIT"
 
