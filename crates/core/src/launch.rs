@@ -187,9 +187,8 @@ pub async fn prepare_slot(
     let mem = inst.memory_mb.unwrap_or(settings.default_memory_mb);
     jvm.push(format!("-Xmx{mem}M"));
     jvm.push(format!("-Xms{}M", (mem / 4).max(256)));
-    for extra in [settings.extra_jvm_args.as_str(), inst.jvm_args.as_deref().unwrap_or("")] {
-        jvm.extend(extra.split_whitespace().map(String::from));
-    }
+    let extra = inst.jvm_args.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(settings.extra_jvm_args.as_str());
+    jvm.extend(extra.split_whitespace().map(String::from));
     let (jvm_def, game_def) = match &v.arguments {
         Some(a) => (expand_args(&a.jvm, &f), expand_args(&a.game, &f)),
         None => (

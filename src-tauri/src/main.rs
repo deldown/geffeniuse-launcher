@@ -367,6 +367,7 @@ fn main() {
             running_instances,
             recent_play,
             set_instance_memory,
+            set_instance_jvm_args,
             system_memory_mb,
             set_instance_sync,
             sync_now,

@@ -231,6 +231,8 @@ PATTERNS.unshift(
   [/^Neue Version (.+)$/, (v) => `New version ${v}`],
 );
 Object.assign(EN, {
+  "JVM-Argumente": "JVM arguments",
+  "Eigene JVM-Argumente nur für dieses Modpack. Leer lassen, um die allgemeinen aus den Optionen zu nutzen. Die Argumente werden mit Leerzeichen getrennt.": "JVM arguments for this modpack only. Leave empty to use the general ones from Options. Separate arguments with spaces.",
   "Fabric API automatisch in neue Modpacks packen": "Add Fabric API to new modpacks automatically",
   "Bei Fabric kommt Fabric API dazu, bei Quilt QFAPI. Fast alle Mods brauchen das. Forge und NeoForge bringen es selbst mit.": "Fabric gets Fabric API, Quilt gets QFAPI. Almost every mod needs it. Forge and NeoForge include it already.",
   "Lese Archiv …": "Reading archive…",

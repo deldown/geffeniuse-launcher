@@ -307,6 +307,24 @@ async function memoryCard(i) {
       total ? h("span", { class: "small dim inl" }, h("span", null, "Dein Rechner hat"), h("span", null, gb(total))) : null),
     warn);
 }
+function jvmCard(i) {
+  const input = h("input", { type: "text", value: i.jvm_args || "", maxlength: 2000, placeholder: "z. B. -XX:+UseG1GC -XX:MaxGCPauseMillis=50", "aria-label": "JVM-Argumente" });
+  let last = i.jvm_args || "";
+  input.addEventListener("change", async () => {
+    const value = input.value.trim();
+    if (value === last) return;
+    try {
+      await call("set_instance_jvm_args", { id: i.id, args: value });
+      i.jvm_args = value || null;
+      last = value;
+      toast("Gespeichert");
+    } catch { input.value = last; }
+  });
+  return h("section", { class: "block setting-card" },
+    h("h2", null, "JVM-Argumente"),
+    h("p", { class: "small dim" }, "Eigene JVM-Argumente nur für dieses Modpack. Leer lassen, um die allgemeinen aus den Optionen zu nutzen. Die Argumente werden mit Leerzeichen getrennt."),
+    input);
+}
 async function settingsTab(body, i) {
   const globalOff = state.settings.sync_options === false;
   const sw = h("label", { class: "switch" },
@@ -337,7 +355,7 @@ async function settingsTab(body, i) {
         try { const copy = await call("duplicate_instance", { id: i.id }); toast("„" + copy.name + "“ erstellt"); state.instanceId = copy.id; state.tab = "content"; go("instance"); } catch { btn.disabled = false; }
       } }, "Duplizieren"),
       h("button", { onclick: () => exportChoice(i) }, "Exportieren …")));
-  body.append(await memoryCard(i), manageCard, folderCard, h("section", { class: "block setting-card" },
+  body.append(await memoryCard(i), jvmCard(i), manageCard, folderCard, h("section", { class: "block setting-card" },
     h("div", { class: "split" },
       h("div", null, h("h2", null, "Minecraft-Einstellungen teilen"),
         h("p", { class: "small dim" }, "Sichtfeld, Steuerung, Grafik und die Serverliste gelten für alle Modpacks, die mitmachen. Vor dem Start übernimmt dieses Modpack die gemeinsamen Werte, nach dem Beenden fließen seine Änderungen zurück."),

@@ -145,6 +145,8 @@
   "Beide Fenster nutzen denselben Modpack-Ordner. Öffne darin nicht dieselbe Welt zweimal, sonst kann sie beschädigt werden. Mehr als vier Fenster gehen nicht. „Beenden“ schließt alle Fenster.": "As duas janelas usam a mesma pasta do modpack. Não abra o mesmo mundo nas duas, pois ele pode corromper. O limite é de quatro janelas. “Encerrar o jogo” fecha todas.",
   "Der Launcher ist noch in der Beta. Fehler bitte melden.": "O launcher ainda está em beta. Se encontrar um erro, avise a gente.",
   "Die Landschaft folgt dem Datum. Automatisch ist Blau, zu Halloween, Weihnachten und Silvester mit passenden Farben.": "A paisagem muda conforme a data. No modo automático, o azul é a cor padrão, com cores temáticas no Halloween, no Natal e no Ano-Novo.",
+  "JVM-Argumente": "Argumentos da JVM",
+  "Eigene JVM-Argumente nur für dieses Modpack. Leer lassen, um die allgemeinen aus den Optionen zu nutzen. Die Argumente werden mit Leerzeichen getrennt.": "Argumentos da JVM apenas para este modpack. Deixe vazio para usar os gerais das Opções. Separe os argumentos com espaços.",
   "Fabric API automatisch in neue Modpacks packen": "Adicionar Fabric API automaticamente aos novos modpacks",
   "Bei Fabric kommt Fabric API dazu, bei Quilt QFAPI. Fast alle Mods brauchen das. Forge und NeoForge bringen es selbst mit.": "O Fabric recebe Fabric API e o Quilt recebe QFAPI. Quase todos os mods precisam dessas APIs. Forge e NeoForge já incluem as próprias."
  },

@@ -92,7 +92,7 @@ async function viewSettings(v) {
   const toggle = (label, key, hint) => h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: !!s[key], onchange: (e) => saveSettings({ [key]: e.target.checked }) }), h("span", null, label, hint ? h("div", { class: "small dim" }, hint) : null));
   const mod = (label, key) => h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: !!s.modules[key], onchange: (e) => saveSettings({ modules: { ...state.settings.modules, [key]: e.target.checked } }) }), label);
   const num = (label, key, min, max, step = 1) => h("label", { class: "field" }, label, h("input", { type: "number", min, max, step, value: s[key], onchange: (e) => saveSettings({ [key]: Number(e.target.value) }) }));
-  const text = (label, key, ph = "") => h("label", { class: "field" }, label, h("input", { type: "text", value: s[key] || "", placeholder: ph, onchange: (e) => saveSettings({ [key]: e.target.value || null }) }));
+  const text = (label, key, ph = "", nullable = false) => h("label", { class: "field" }, label, h("input", { type: "text", value: s[key] || "", placeholder: ph, onchange: (e) => saveSettings({ [key]: e.target.value || (nullable ? null : "") }) }));
   const colors = [["auto", "Automatisch", "conic-gradient(#3f7ae0, #f08a1c, #e0453a, #f2c94c, #3f7ae0)"], ["blue", "Blau", "#3f7ae0"], ["green", "Grün", "#4fb948"], ["red", "Rot", "#e0503c"], ["gold", "Gold", "#e0a91f"], ["purple", "Lila", "#9a62e0"]];
   v.append(h("div", { class: "head" }, h("h1", null, "Optionen")),
     h("div", { class: "settings-grid" }, await accountsSection(), await updateSection(),
@@ -116,7 +116,7 @@ async function viewSettings(v) {
         h("div", { class: "row", style: "margin-top:10px" }, h("button", { onclick: () => showSetup(0) }, "Einrichtung wiederholen"))),
       h("section", { class: "block" }, h("h2", null, "Spiel"),
         num("Standard-Arbeitsspeicher (MB)", "default_memory_mb", 512, 65536, 256),
-        text("Java-Pfad", "java_path", "automatisch"), text("Zusätzliche JVM-Argumente", "extra_jvm_args"),
+        text("Java-Pfad", "java_path", "automatisch", true), text("Zusätzliche JVM-Argumente", "extra_jvm_args"),
         num("Parallele Downloads", "parallel_downloads", 1, 32),
         h("div", { class: "field" }, h("span", null, "Nach dem Start des Spiels"),
           dropdown({ options: [["keep", "Launcher offen lassen"], ["minimize", "Launcher minimieren"], ["close", "Launcher schließen"]], value: s.after_start || "keep", label: "Nach dem Start des Spiels", onChange: (k) => saveSettings({ after_start: k }) }),

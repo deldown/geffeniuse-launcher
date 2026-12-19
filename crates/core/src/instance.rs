@@ -92,6 +92,16 @@ pub async fn set_sync(dirs: &Dirs, id: &str, on: bool) -> Result<()> {
     save(dirs, &inst).await
 }
 
+/// Extra JVM arguments for this modpack; empty goes back to the launcher-wide default.
+pub async fn set_jvm_args(dirs: &Dirs, id: &str, args: &str) -> Result<()> {
+    let cleaned: String = args.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined: String = joined.chars().take(2000).collect();
+    let mut inst = get(dirs, id).await?;
+    inst.jvm_args = if joined.is_empty() { None } else { Some(joined) };
+    save(dirs, &inst).await
+}
+
 pub async fn rename(dirs: &Dirs, id: &str, name: &str) -> Result<()> {
     let name = clean_name(name)?.to_string();
     let mut inst = get(dirs, id).await?;
@@ -348,6 +358,22 @@ mod tests {
         assert!(set_memory(&dirs, &i.id, Some(64)).await.is_err() && set_memory(&dirs, &i.id, Some(9_999_999)).await.is_err());
         set_memory(&dirs, &i.id, None).await.unwrap();
         assert_eq!(get(&dirs, &i.id).await.unwrap().memory_mb, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn jvm_args_are_per_instance_and_cleaned() {
+        let root = std::env::temp_dir().join(format!("gn-jvm-{}", uuid::Uuid::new_v4()));
+        let dirs = Dirs::new(&root);
+        let a = create(&dirs, "PvP", "1.21.1", Loader::Fabric, None, None).await.unwrap();
+        let b = create(&dirs, "Survival", "1.21.1", Loader::Fabric, None, None).await.unwrap();
+        set_jvm_args(&dirs, &a.id, "  -XX:+UseG1GC\n-XX:MaxGCPauseMillis=50  ").await.unwrap();
+        set_jvm_args(&dirs, &b.id, "-Xss2M").await.unwrap();
+        assert_eq!(get(&dirs, &a.id).await.unwrap().jvm_args.as_deref(), Some("-XX:+UseG1GC -XX:MaxGCPauseMillis=50"));
+        assert_eq!(get(&dirs, &b.id).await.unwrap().jvm_args.as_deref(), Some("-Xss2M"));
+        set_jvm_args(&dirs, &a.id, "   ").await.unwrap();
+        assert_eq!(get(&dirs, &a.id).await.unwrap().jvm_args, None);
+        assert!(set_jvm_args(&dirs, "../x", "-Xmx1G").await.is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

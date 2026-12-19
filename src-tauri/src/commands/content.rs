@@ -108,6 +108,11 @@ pub(crate) async fn set_instance_memory(app: State<'_, App>, id: String, mb: Opt
     core::instance::set_memory(&app.dirs, &id, mb).await.map_err(err)
 }
 
+#[tauri::command]
+pub(crate) async fn set_instance_jvm_args(app: State<'_, App>, id: String, args: String) -> R<()> {
+    core::instance::set_jvm_args(&app.dirs, &id, &args).await.map_err(err)
+}
+
 /// Installed RAM in MB, or 0 when it cannot be read.
 #[tauri::command]
 pub(crate) fn system_memory_mb() -> u64 {
