@@ -95,21 +95,23 @@ fn process_start(_pid: u32) -> Option<u64> {
 /// Asks the game process to end (and, on Windows, its children); `force` does not let it save first.
 pub fn kill(pid: u32, force: bool) {
     #[cfg(target_os = "windows")]
-    let _ = force;
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
+    {
+        let _ = force;
+        if windows::terminate(pid) {
+            return;
+        }
+        // Fallback for processes TerminateProcess cannot open (for example across integrity levels).
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("taskkill");
         c.args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000);
-        c
-    };
+        let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
     #[cfg(not(target_os = "windows"))]
-    let mut cmd = {
+    {
         let mut c = std::process::Command::new("kill");
         c.args([if force { "-KILL" } else { "-TERM" }, &pid.to_string()]);
-        c
-    };
-    let _ = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -121,6 +123,21 @@ mod windows {
         fn QueryFullProcessImageNameW(handle: *mut core::ffi::c_void, flags: u32, name: *mut u16, len: *mut u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetProcessTimes(handle: *mut core::ffi::c_void, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn TerminateProcess(handle: *mut core::ffi::c_void, code: u32) -> i32;
+    }
+
+    /// Ends the process directly. Unlike taskkill this does not depend on PATH or a console helper.
+    pub fn terminate(pid: u32) -> bool {
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(h, 1) != 0;
+            CloseHandle(h);
+            ok
+        }
     }
 
     /// Unix seconds at which the process was created.

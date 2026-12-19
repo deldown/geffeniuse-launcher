@@ -265,7 +265,14 @@ pub(crate) async fn launch_instance(app: State<'_, App>, handle: AppHandle, id: 
                 let code = loop {
                     tokio::select! {
                         s = child.wait() => break s.ok().and_then(|s| s.code()),
-                        () = cancel2.notified() => { killed = true; let _ = child.kill().await; break None; }
+                        () = cancel2.notified() => {
+                            killed = true;
+                            let _ = child.kill().await;
+                            if pid != 0 {
+                                let _ = tokio::task::spawn_blocking(move || core::running::kill(pid, true)).await;
+                            }
+                            break None;
+                        }
                         _ = tick.tick() => {
                             let now = started.elapsed().as_secs();
                             let _ = core::instance::add_playtime(&dirs, &id2, now - counted).await;
@@ -326,13 +333,24 @@ pub(crate) async fn start_game(app: &App, handle: &AppHandle, inst: &Instance, c
 }
 
 #[tauri::command]
-pub(crate) fn stop_instance(app: State<'_, App>, id: String) {
+pub(crate) async fn stop_instance(app: State<'_, App>, id: String) -> R<()> {
     let extra = format!("{id}#");
-    for (key, n) in app.runs.lock().unwrap().iter() {
-        if *key == id || key.starts_with(&extra) {
-            n.notify_one();
+    let handles: Vec<_> = app.runs.lock().unwrap().iter()
+        .filter(|(key, _)| *key == &id || key.starts_with(&extra))
+        .map(|(_, n)| n.clone())
+        .collect();
+    // End the main process directly too, so stopping never depends on the watcher task being awake.
+    if let Some(state) = core::running::read(&app.dirs, &id).await {
+        let game = core::instance::game_dir(&app.dirs, &id);
+        if core::running::alive(state.pid, &game, state.started) {
+            let pid = state.pid;
+            let _ = tokio::task::spawn_blocking(move || core::running::kill(pid, false)).await;
         }
     }
+    for n in handles {
+        n.notify_one();
+    }
+    Ok(())
 }
 
 pub(crate) const MAX_WINDOWS: u32 = 4;
@@ -370,11 +388,17 @@ pub(crate) async fn launch_extra(app: &App, handle: &AppHandle, id: &str) -> R<(
     match start_game(app, handle, &inst, &cancel, Vec::new(), slot).await {
         Ok(Some(mut child)) => {
             let (h, key2, id2) = (handle.clone(), key.clone(), id.to_string());
+            let pid = child.id().unwrap_or(0);
             tokio::spawn(async move {
                 let (handle, key, id) = (h, key2, id2);
                 tokio::select! {
                     _ = child.wait() => {}
-                    () = cancel.notified() => { let _ = child.kill().await; }
+                    () = cancel.notified() => {
+                        let _ = child.kill().await;
+                        if pid != 0 {
+                            let _ = tokio::task::spawn_blocking(move || core::running::kill(pid, true)).await;
+                        }
+                    }
                 }
                 let app = handle.state::<App>();
                 app.runs.lock().unwrap().remove(&key);

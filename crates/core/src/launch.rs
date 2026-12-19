@@ -109,20 +109,27 @@ pub async fn prepare_slot(
     let on_progress = &on_progress;
     // Signing in takes several requests to Microsoft; the files are checked at the same time.
     let files = async {
+        let loader_version = match inst.loader {
+            Loader::Vanilla => None,
+            _ => match inst.loader_version.clone() {
+                Some(v) => Some(v),
+                None => {
+                    let v = crate::loaders::latest_loader(client, inst.loader, &inst.mc_version).await?;
+                    let mut saved = inst.clone();
+                    saved.loader_version = Some(v.clone());
+                    let _ = instance::save(dirs, &saved).await;
+                    Some(v)
+                }
+            },
+        };
         let vid = match inst.loader {
             Loader::Vanilla => inst.mc_version.clone(),
             Loader::Fabric | Loader::Quilt => {
-                let lv = match &inst.loader_version {
-                    Some(v) => v.clone(),
-                    None => crate::loaders::latest_loader(client, inst.loader, &inst.mc_version).await?,
-                };
+                let lv = loader_version.clone().context("loader version missing")?;
                 crate::loaders::install_profile(dirs, client, inst.loader, &inst.mc_version, &lv).await?
             }
             Loader::Forge | Loader::Neoforge => {
-                let lv = match &inst.loader_version {
-                    Some(v) => v.clone(),
-                    None => crate::loaders::latest_loader(client, inst.loader, &inst.mc_version).await?,
-                };
+                let lv = loader_version.clone().context("loader version missing")?;
                 // The installer needs the same Java the game will use.
                 let vanilla = mojang::resolve_version(dirs, client, &inst.mc_version).await?;
                 let major = vanilla.java_version.as_ref().map_or(8, |j| j.major_version);

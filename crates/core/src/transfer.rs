@@ -165,7 +165,12 @@ pub async fn export(dirs: &Dirs, client: &reqwest::Client, id: &str, format: For
     if dest.extension().and_then(|e| e.to_str()) != Some(format.extension()) {
         bail!("the file must end in .{}", format.extension());
     }
-    let inst = instance::get(dirs, id).await?;
+    let mut inst = instance::get(dirs, id).await?;
+    if format == Format::Mrpack && inst.loader != Loader::Vanilla && inst.loader_version.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        let lv = crate::loaders::latest_loader(client, inst.loader, &inst.mc_version).await?;
+        inst.loader_version = Some(lv);
+        let _ = instance::save(dirs, &inst).await;
+    }
     let game = instance::game_dir(dirs, id);
     let (mut extra, mut files) = (Vec::new(), Vec::new());
     match format {
