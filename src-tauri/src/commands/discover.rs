@@ -146,9 +146,12 @@ pub(crate) async fn install_curseforge_pack_inner(
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        apply_pack_icon(app, &inst.id, icon).await;
         emit_progress(&handle, "identify", Progress { done: 0, total: 0 });
-        if cancel.run(core::mods::identify(&app.dirs, &app.http, &inst.id)).await.is_err() && cancel.is_cancelled() {
+        let (_, id_res) = tokio::join!(
+            cancel.run(async { apply_pack_icon(app, &inst.id, icon).await; Ok(()) }),
+            cancel.run(core::mods::identify(&app.dirs, &app.http, &inst.id))
+        );
+        if id_res.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         let instance = core::instance::get(&app.dirs, &inst.id).await.map_err(err)?;
@@ -163,15 +166,37 @@ pub(crate) async fn install_curseforge_pack_inner(
 
 #[tauri::command]
 pub(crate) async fn modpack_contents(app: State<'_, App>, source: String, project: String) -> R<Vec<core::packs::PackEntry>> {
-    match source.as_str() {
-        "modrinth" => core::packs::contents_modrinth(&app.dirs, &app.http, &project).await.map_err(err),
-        "curseforge" => {
-            let cf = cf_client(&*app.settings.lock().await)?;
-            let id: u32 = project.parse().map_err(err)?;
-            core::packs::contents_curseforge(&app.dirs, &app.http, &cf, id).await.map_err(err)
+    let cf = if source == "curseforge" {
+        Some(cf_client(&*app.settings.lock().await)?)
+    } else {
+        None
+    };
+    let cache_key = (source.clone(), project.clone());
+    {
+        let cache = app.pack_contents_cache.lock().unwrap();
+        if let Some((at, list)) = cache.get(&cache_key) {
+            if at.elapsed() < std::time::Duration::from_secs(10 * 60) {
+                return Ok(list.clone());
+            }
         }
-        _ => Err("unknown source".into()),
     }
+    let list = match source.as_str() {
+        "modrinth" => core::packs::contents_modrinth(&app.dirs, &app.http, &project).await.map_err(err)?,
+        "curseforge" => {
+            let cf = cf.unwrap();
+            let id: u32 = project.parse().map_err(err)?;
+            core::packs::contents_curseforge(&app.dirs, &app.http, &cf, id).await.map_err(err)?
+        }
+        _ => return Err("unknown source".into()),
+    };
+    {
+        let mut cache = app.pack_contents_cache.lock().unwrap();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(cache_key, (std::time::Instant::now(), list.clone()));
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -212,9 +237,12 @@ pub(crate) async fn install_modrinth_pack_inner(
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        apply_pack_icon(app, &inst.id, icon).await;
         emit_progress(&handle, "identify", Progress { done: 0, total: 0 });
-        if cancel.run(core::mods::identify(&app.dirs, &app.http, &inst.id)).await.is_err() && cancel.is_cancelled() {
+        let (_, id_res) = tokio::join!(
+            cancel.run(async { apply_pack_icon(app, &inst.id, icon).await; Ok(()) }),
+            cancel.run(core::mods::identify(&app.dirs, &app.http, &inst.id))
+        );
+        if id_res.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         core::instance::get(&app.dirs, &inst.id).await.map_err(err)

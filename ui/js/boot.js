@@ -7,6 +7,7 @@ const LOG_MAX_LINES = 3000;
 const logQueue = [];
 let logQueued = false;
 let logChunks = [];
+let logTotal = 0;
 function flushLog() {
   logQueued = false;
   const el = state.logEl;
@@ -16,8 +17,8 @@ function flushLog() {
   const chunk = document.createTextNode((logChunks.length ? "\n" : "") + lines.join("\n"));
   el.append(chunk);
   logChunks.push([chunk, lines.length]);
-  let total = logChunks.reduce((n, c) => n + c[1], 0);
-  while (total > LOG_MAX_LINES && logChunks.length > 1) { const [old, n] = logChunks.shift(); old.remove(); total -= n; }
+  logTotal += lines.length;
+  while (logTotal > LOG_MAX_LINES && logChunks.length > 1) { const [old, n] = logChunks.shift(); old.remove(); logTotal -= n; }
   if (state.logEmpty) state.logEmpty.hidden = true;
   if (stick) el.scrollTop = el.scrollHeight;
 }
@@ -107,18 +108,30 @@ async function checkUpdate() {
 }
 
 (async () => {
-  state.settings = await invoke("get_settings");
+  const settingsP = invoke("get_settings");
+  const playerP = invoke("player_info").catch(() => null);
+  const runningP = invoke("running_instances").catch(() => []);
+  const instancesP = listInstances().catch(() => []);
+  state.settings = await settingsP;
+  const recentP = state.settings.home_recent > 0 ? listRecent(state.settings.home_recent) : Promise.resolve([]);
   await loadLanguage(state.settings.language);
   applySettings();
-  try { await loadPlayer(); } catch { state.player = null; }
+  const [player, running] = await Promise.all([playerP, runningP, instancesP, recentP]);
+  state.player = player;
   // A game started before the launcher was closed is still running: show it as such.
-  for (const id of await invoke("running_instances").catch(() => [])) { state.busy.add(id); state.running.add(id); }
-  renderNav(); render(); refreshSkin(); loadVersions().catch(() => {}); if (state.settings.version_pictures !== false) loadVersionImages();
-  listAccounts().then((l) => l.forEach((a) => a.skin && skinImage(a.skin))).catch(() => {});
+  for (const id of running) { state.busy.add(id); state.running.add(id); }
   if (state.player?.skin) skinImage(state.player.skin);
+  renderNav(); render();
   if (!state.settings.setup_done) showSetup();
   new ResizeObserver(() => movePills(true)).observe($("#nav"));
   document.fonts?.ready.then(() => movePills(true));
+  // Defer background prefetches so first paint and user input stay uncontested.
+  setTimeout(() => {
+    refreshSkin();
+    loadVersions().catch(() => {});
+    if (state.settings.version_pictures !== false) loadVersionImages();
+    listAccounts().then((l) => l.forEach((a) => a.skin && skinImage(a.skin))).catch(() => {});
+  }, 400);
   setInterval(applyTheme, 5 * 60 * 1000);
   setTimeout(checkUpdate, 3000);
 })();

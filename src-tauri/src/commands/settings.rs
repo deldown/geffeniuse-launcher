@@ -14,6 +14,11 @@ pub(crate) async fn save_settings(app: State<'_, App>, settings: Settings) -> R<
     let mut stored = app.settings.lock().await;
     s.save(&app.dirs).await.map_err(err)?;
     *stored = s.clone();
+    drop(stored);
+    if !s.curseforge_usable() {
+        app.details_cache.lock().unwrap().retain(|(src, _), _| src != "curseforge");
+        app.pack_contents_cache.lock().unwrap().retain(|(src, _), _| src != "curseforge");
+    }
     app.discord.configure(&s);
     Ok(s)
 }

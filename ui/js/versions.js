@@ -44,12 +44,14 @@ function seeded(seed) {
 }
 const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const mixHex = (a, b, t) => "#" + rgb(a).map((v, i) => Math.round(v + (rgb(b)[i] - v) * t).toString(16).padStart(2, "0")).join("");
-const artUrls = new Map();
+const artUrls = new Map(), artResolved = new Map();
 function drawArt(family) {
   const img = document.createElement("img");
   img.className = "vart"; img.alt = "";
+  const ready = artResolved.get(family);
+  if (ready) { img.src = ready; return img; }
   let url = artUrls.get(family);
-  if (!url) artUrls.set(family, url = new Promise((r) => drawArtRaw(family).toBlob((b) => r(URL.createObjectURL(b)))));
+  if (!url) artUrls.set(family, url = new Promise((r) => drawArtRaw(family).toBlob((b) => { const u = URL.createObjectURL(b); artResolved.set(family, u); r(u); })));
   url.then((u) => { img.src = u; });
   return img;
 }
@@ -238,10 +240,22 @@ async function createDialog() {
   if (state.settings.version_picker === "simple") return createDialogSimple(versions);
   const noPics = state.settings.version_pictures === false;
   const pictures = noPics ? { byId: new Map(), byFamily: new Map() } : await Promise.race([loadVersionImages(), new Promise((r) => setTimeout(() => r({ byId: new Map(), byFamily: new Map() }), 1500))]);
-  const groups = VERSION_GROUPS.filter(([g]) => versions.some((x) => x.category === g));
+  const byGroup = new Map(), idSetByGroup = new Map(), byFamily = new Map(), releaseFamilies = [];
+  for (const x of versions) {
+    let arr = byGroup.get(x.category);
+    if (!arr) { byGroup.set(x.category, (arr = [])); idSetByGroup.set(x.category, new Set()); }
+    arr.push(x);
+    idSetByGroup.get(x.category).add(x.id);
+    if (x.category === "release") {
+      const f = familyOf(x.id);
+      let fa = byFamily.get(f);
+      if (!fa) { byFamily.set(f, (fa = [])); releaseFamilies.push(f); }
+      fa.push(x);
+    }
+  }
+  const groups = VERSION_GROUPS.filter(([g]) => byGroup.has(g));
   let group = "release", family = "", version = "", loader = "fabric";
-  const inGroup = () => versions.filter((x) => x.category === group);
-  const families = () => [...new Set(inGroup().map((x) => familyOf(x.id)))];
+  const inGroup = () => byGroup.get(group) || [];
   const name = h("input", { type: "text", value: "Mein Modpack", maxlength: 60, "aria-label": "Name" });
   const grid = h("div", { class: "vgrid" });
   const go_ = h("button", { class: "primary xl", onclick: async () => {
@@ -250,7 +264,10 @@ async function createDialog() {
   } });
   const info = h("div", { class: "vinfo" });
   const chips = h("div", { class: "vchips" });
-  const loaders = h("div", { class: "vloaders" });
+  const loaderBtns = LOADERS.map((l) => h("button", { class: "vloader", "data-loader": l, "aria-pressed": String(l === loader), onclick: () => { loader = l; paintSide(); } },
+    l === "vanilla" ? cube(l) : h("img", { class: "lico", src: "art/loader-" + l + (l === "forge" ? ".jpg" : ".png"), alt: "", width: 34, height: 34 }),
+    h("span", { class: "vl-name" }, LOADER_INFO[l][0]), h("span", { class: "vl-hint small dim" }, LOADER_INFO[l][1])));
+  const loaders = h("div", { class: "vloaders" }, ...loaderBtns);
   const unsure = h("p", { class: "small", style: "color:#ffd35a", hidden: true }, "Snapshots, Experimente und Aprilscherze laufen nur ohne Loader und sind nicht für Spielstände gedacht, die du behalten willst.");
   const paintCards = () => { for (const card of grid.children) card.setAttribute("aria-pressed", String(card.dataset.key === (group === "release" ? family : version))); };
   const paintSide = () => {
@@ -258,32 +275,39 @@ async function createDialog() {
     const [title, desc] = rel ? FAMILY_INFO[family] || ["Minecraft " + family, "Neue Version von Mojang."] : ["Minecraft " + version, VERSION_GROUPS.find(([g]) => g === group)[1]];
     info.replaceChildren(...[h("h3", null, title), rel ? h("p", { class: "small dim" }, desc) : null].filter(Boolean));
     chips.parentElement.style.display = rel ? "" : "none";
-    chips.replaceChildren(...(rel ? versions.filter((x) => x.category === "release" && familyOf(x.id) === family).map((x) => h("button", { class: "vchip", "aria-pressed": String(x.id === version), onclick: () => { version = x.id; paintSide(); } }, x.id)) : []));
+    chips.replaceChildren(...(rel ? (byFamily.get(family) || []).map((x) => h("button", { class: "vchip", "aria-pressed": String(x.id === version), onclick: () => { version = x.id; paintSide(); } }, x.id)) : []));
     loaders.parentElement.style.display = rel ? "" : "none";
     unsure.hidden = rel;
-    loaders.replaceChildren(...LOADERS.map((l) => h("button", { class: "vloader", "aria-pressed": String(l === loader), onclick: () => { loader = l; paintSide(); } },
-      l === "vanilla" ? cube(l) : h("img", { class: "lico", src: "art/loader-" + l + (l === "forge" ? ".jpg" : ".png"), alt: "", width: 34, height: 34 }), h("span", { class: "vl-name" }, LOADER_INFO[l][0]), h("span", { class: "vl-hint small dim" }, LOADER_INFO[l][1]))));
+    for (const btn of loaderBtns) btn.setAttribute("aria-pressed", String(btn.dataset.loader === loader));
     go_.replaceChildren(h("span", null, "Erstellen"), h("span", { class: "count" }, version + (rel ? " · " + LOADER_INFO[loader][0] : "")));
   };
   const cardCache = new Map(), cardState = new Map();
   grid.addEventListener("scroll", () => { if (group !== "release" && grid.scrollTop + grid.clientHeight > grid.scrollHeight - 300) cardState.get(group)?.more(); }, { passive: true });
+  const pickSelection = () => {
+    if (group === "release") {
+      if (!byFamily.has(family)) family = releaseFamilies[0] || "";
+      const famVers = byFamily.get(family) || [];
+      if (!famVers.some((x) => x.id === version)) version = famVers[0]?.id || "";
+    } else {
+      const items = inGroup();
+      if (!idSetByGroup.get(group)?.has(version)) version = items[0]?.id || "";
+    }
+  };
   const fillGrid = () => {
     const cached = cardCache.get(group);
     if (cached) {
       grid.replaceChildren(...cached);
-      if (group === "release") { family = families().includes(family) ? family : families()[0]; version = versions.some((x) => x.id === version && familyOf(x.id) === family && x.category === "release") ? version : versions.find((x) => x.category === "release" && familyOf(x.id) === family).id; }
-      else version = inGroup().some((x) => x.id === version) ? version : inGroup()[0].id;
+      pickSelection();
       paintCards(); paintSide();
       return;
     }
     grid.replaceChildren();
     if (group === "release") {
-      for (const f of families()) {
-        grid.append(h("button", { class: "vcard", "data-key": f, "aria-label": f + (FAMILY_INFO[f] ? " " + FAMILY_INFO[f][0] : ""), onclick: () => { family = f; version = versions.find((x) => x.category === "release" && familyOf(x.id) === f).id; paintCards(); paintSide(); } },
+      for (const f of releaseFamilies) {
+        grid.append(h("button", { class: "vcard", "data-key": f, "aria-label": f + (FAMILY_INFO[f] ? " " + FAMILY_INFO[f][0] : ""), onclick: () => { family = f; version = byFamily.get(f)[0].id; paintCards(); paintSide(); } },
           !noPics && (pictures.byFamily.has(f) || BUNDLED_FAMILIES.has(f)) ? h("img", { class: "vart photo", src: pictures.byFamily.get(f) || bundledImage(f), decoding: "async", alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: (e) => e.target.replaceWith(drawArt(f)) }) : drawArt(f), h("span", { class: "vshade" }), h("span", { class: "vnum" }, f), h("span", { class: "vname" }, FAMILY_INFO[f]?.[0] || "")));
       }
-      family = families().includes(family) ? family : families()[0];
-      version = versions.some((x) => x.id === version && familyOf(x.id) === family && x.category === "release") ? version : versions.find((x) => x.category === "release" && familyOf(x.id) === family).id;
+      pickSelection();
     } else {
       const items = inGroup(), nodes = [];
       const make = (x) => h("button", { class: "vcard small", "data-key": x.id, "aria-label": x.id, onclick: () => { version = x.id; paintCards(); paintSide(); } },
@@ -291,7 +315,7 @@ async function createDialog() {
       const state = { nodes, more() { if (nodes.length >= items.length) return; const next = items.slice(nodes.length, nodes.length + 24).map(make); nodes.push(...next); grid.append(...next); paintCards(); } };
       cardState.set(group, state);
       state.more();
-      version = inGroup().some((x) => x.id === version) ? version : inGroup()[0].id;
+      pickSelection();
     }
     cardCache.set(group, group === "release" ? [...grid.children] : cardState.get(group).nodes);
     paintCards(); paintSide();

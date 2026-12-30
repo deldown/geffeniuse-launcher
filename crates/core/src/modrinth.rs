@@ -1,5 +1,6 @@
 use crate::instance::Loader;
 use anyhow::{Context, bail, Result};
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 const API: &str = "https://api.modrinth.com/v2";
@@ -239,28 +240,47 @@ pub async fn projects_by_hash(client: &reqwest::Client, hashes: &[String]) -> Re
 /// Newest version for this Minecraft version and loader of the project each local file (by SHA-1) belongs to.
 pub async fn latest_by_hash(client: &reqwest::Client, hashes: &[String], mc: &str, loader: Loader) -> Result<std::collections::HashMap<String, Version>> {
     check_mc(mc)?;
+    if hashes.is_empty() {
+        return Ok(Default::default());
+    }
+    let chunks: Vec<Vec<String>> = hashes.chunks(200).map(|c| c.to_vec()).collect();
+    let tags = loader_tags(loader);
+    let mut results = stream::iter(chunks)
+        .map(|chunk| async move {
+            let r = client
+                .post(format!("{API}/version_files/update"))
+                .json(&serde_json::json!({ "hashes": chunk, "algorithm": "sha1", "loaders": tags, "game_versions": [mc] }))
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok::<_, anyhow::Error>(r.json::<std::collections::HashMap<String, Version>>().await?)
+        })
+        .buffer_unordered(4);
     let mut out = std::collections::HashMap::new();
-    for chunk in hashes.chunks(200) {
-        let r = client
-            .post(format!("{API}/version_files/update"))
-            .json(&serde_json::json!({ "hashes": chunk, "algorithm": "sha1", "loaders": loader_tags(loader), "game_versions": [mc] }))
-            .send()
-            .await?
-            .error_for_status()?;
-        out.extend(r.json::<std::collections::HashMap<String, Version>>().await?);
+    while let Some(res) = results.next().await {
+        out.extend(res?);
     }
     Ok(out)
 }
 
 pub async fn projects(client: &reqwest::Client, ids: &[String]) -> Result<Vec<Project>> {
-    let mut out = Vec::new();
-    for chunk in ids.chunks(100) {
-        for id in chunk {
-            check_token(id)?;
-        }
-        let list = serde_json::to_string(chunk)?;
-        let r = client.get(format!("{API}/projects")).query(&[("ids", list.as_str())]).send().await?.error_for_status()?;
-        out.extend(r.json::<Vec<Project>>().await?);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    for id in ids {
+        check_token(id)?;
+    }
+    let chunks: Vec<Vec<String>> = ids.chunks(100).map(|c| c.to_vec()).collect();
+    let mut results = stream::iter(chunks)
+        .map(|chunk| async move {
+            let list = serde_json::to_string(&chunk)?;
+            let r = client.get(format!("{API}/projects")).query(&[("ids", list.as_str())]).send().await?.error_for_status()?;
+            Ok::<_, anyhow::Error>(r.json::<Vec<Project>>().await?)
+        })
+        .buffer_unordered(4);
+    let mut out = Vec::with_capacity(ids.len());
+    while let Some(res) = results.next().await {
+        out.extend(res?);
     }
     Ok(out)
 }

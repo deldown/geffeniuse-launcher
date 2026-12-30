@@ -37,18 +37,29 @@ function renderNav() {
   movePills(true);
 }
 function movePills(instant = false) {
-  for (const g of document.querySelectorAll("#nav .navgroup")) {
+  const groups = [...document.querySelectorAll("#nav .navgroup")];
+  const entries = groups.map((g) => {
     let pill = g.querySelector(".nav-pill");
     if (!pill) { pill = h("span", { class: "nav-pill", "aria-hidden": "true" }); g.prepend(pill); }
-    const a = g.querySelector('.nav-item[aria-current="page"]');
-    if (!a) { pill.style.opacity = "0"; continue; }
-    const jump = instant || pill.style.opacity !== "1";
-    if (jump) pill.style.transition = instant ? "none" : "opacity 160ms var(--ease)";
-    pill.style.width = a.offsetWidth + "px";
-    pill.style.transform = `translateX(${a.offsetLeft}px)`;
-    if (jump) { void pill.offsetWidth; }
-    pill.style.opacity = "1";
-    if (jump) { void pill.offsetWidth; pill.style.transition = ""; }
+    return [pill, g.querySelector('.nav-item[aria-current="page"]')];
+  });
+  // Batch all layout reads before writes so the browser does not thrash layout between nav groups.
+  const metrics = entries.map(([pill, a]) => (a ? { w: a.offsetWidth, x: a.offsetLeft, jump: instant || pill.style.opacity !== "1" } : null));
+  const jumped = [];
+  for (let i = 0; i < entries.length; i++) {
+    const [pill] = entries[i], m = metrics[i];
+    if (!m) { pill.style.opacity = "0"; continue; }
+    if (m.jump) pill.style.transition = instant ? "none" : "opacity 160ms var(--ease)";
+    pill.style.width = m.w + "px";
+    pill.style.transform = `translateX(${m.x}px)`;
+    if (m.jump) jumped.push(pill);
+    else pill.style.opacity = "1";
+  }
+  if (jumped.length) {
+    void jumped[0].offsetWidth;
+    for (const pill of jumped) pill.style.opacity = "1";
+    void jumped[0].offsetWidth;
+    for (const pill of jumped) pill.style.transition = "";
   }
 }
 function setActiveNav() {
@@ -68,10 +79,11 @@ async function render() {
   const view = VIEWS()[state.route] || viewHome;
   await view(next);
   if (seq !== renderSeq) return;
-  // Decode the page's images first so nothing pops in after the swap.
-  const imgs = [...next.querySelectorAll("img:not([loading=lazy])")].filter((i) => i.src && !i.complete);
+  // Decode local images briefly so icons don't pop in, without blocking route swaps on remote CDNs.
+  const originPrefix = location.origin && location.origin !== "null" ? location.origin + "/" : null;
+  const imgs = [...next.querySelectorAll("img:not([loading=lazy])")].filter((i) => i.src && !i.complete && ((originPrefix && i.src.startsWith(originPrefix)) || !/^https?:\/\/(?!geffeniuse\.localhost\/|tauri\.localhost\/)/i.test(i.src)));
   if (imgs.length) {
-    await Promise.race([Promise.all(imgs.map((i) => i.decode().catch(() => {}))), new Promise((r) => setTimeout(r, 150))]);
+    await Promise.race([Promise.all(imgs.map((i) => i.decode().catch(() => {}))), new Promise((r) => setTimeout(r, 24))]);
     if (seq !== renderSeq) return;
   }
   const v = $("#view");

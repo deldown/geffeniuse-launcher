@@ -39,17 +39,21 @@ PY
 cat "$MANIFEST"
 if [ "$YES" != 1 ]; then echo "dry run: nothing uploaded. Add --yes to publish (public upload)."; exit 0; fi
 
-# Files first, manifest last: no client ever sees a manifest that points at a missing file.
+# Files first, then check the public copies, manifest last: no client ever sees a manifest that points at a missing or broken file.
 servertag s3 upload "$PROFILE" "$APPIMAGE" "$BUCKET" "$PREFIX/$(basename "$APPIMAGE")" --public
 servertag s3 upload "$PROFILE" "$DEB" "$BUCKET" "$PREFIX/$(basename "$DEB")" --public
 [ -n "$WINSHA" ] && servertag s3 upload "$PROFILE" "$WINZIP" "$BUCKET" "$PREFIX/$(basename "$WINZIP")" --public
-servertag s3 upload "$PROFILE" "$MANIFEST" "$BUCKET" "$PREFIX/latest.json" --public
 
 echo "verifying public download ..."
-curl -fsS "$BASE/latest.json" | python3 -c 'import json,sys; print("manifest ok:", json.load(sys.stdin)["version"])'
 GOT="$(curl -fsS "$BASE/$(basename "$APPIMAGE")" | sha256sum | cut -d' ' -f1)"
 [ "$GOT" = "$SHA" ] && echo "AppImage checksum ok" || { echo "CHECKSUM MISMATCH" >&2; exit 1; }
 if [ -n "$WINSHA" ]; then
   GOTW="$(curl -fsS "$BASE/$(basename "$WINZIP")" | sha256sum | cut -d' ' -f1)"
   [ "$GOTW" = "$WINSHA" ] && echo "Windows zip checksum ok" || { echo "WINDOWS CHECKSUM MISMATCH" >&2; exit 1; }
 fi
+DEBSHA="$(sha256sum "$DEB" | cut -d' ' -f1)"
+GOTD="$(curl -fsS "$BASE/$(basename "$DEB")" | sha256sum | cut -d' ' -f1)"
+[ "$GOTD" = "$DEBSHA" ] && echo ".deb checksum ok" || { echo "DEB CHECKSUM MISMATCH" >&2; exit 1; }
+
+servertag s3 upload "$PROFILE" "$MANIFEST" "$BUCKET" "$PREFIX/latest.json" --public
+curl -fsS "$BASE/latest.json" | python3 -c 'import json,sys; print("manifest ok:", json.load(sys.stdin)["version"])'

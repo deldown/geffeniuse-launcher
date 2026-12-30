@@ -118,15 +118,15 @@ pub async fn add_playtime(dirs: &Dirs, id: &str, secs: u64) -> Result<()> {
     save(dirs, &inst).await
 }
 
-pub async fn list(dirs: &Dirs) -> Result<Vec<Instance>> {
+pub(crate) fn list_sync(dirs: &Dirs) -> Result<Vec<Instance>> {
     let mut out = Vec::new();
-    let mut rd = match tokio::fs::read_dir(dirs.instances()).await {
+    let rd = match std::fs::read_dir(dirs.instances()) {
         Ok(r) => r,
         Err(_) => return Ok(out),
     };
-    while let Some(e) = rd.next_entry().await? {
+    for e in rd.flatten() {
         let f = e.path().join("instance.json");
-        if let Ok(b) = tokio::fs::read(&f).await {
+        if let Ok(b) = std::fs::read(&f) {
             if let Ok(i) = serde_json::from_slice::<Instance>(&b) {
                 if valid_id(&i.id) {
                     out.push(i);
@@ -136,6 +136,11 @@ pub async fn list(dirs: &Dirs) -> Result<Vec<Instance>> {
     }
     out.sort_by_key(|x| std::cmp::Reverse(x.created));
     Ok(out)
+}
+
+pub async fn list(dirs: &Dirs) -> Result<Vec<Instance>> {
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || list_sync(&dirs)).await?
 }
 
 pub async fn get(dirs: &Dirs, id: &str) -> Result<Instance> {

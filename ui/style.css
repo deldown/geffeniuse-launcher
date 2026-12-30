@@ -162,7 +162,7 @@ label.field { display: grid; gap: 6px; font-weight: 500; }
 /* ---- instances ---- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 16px; }
 .list-compact .grid { grid-template-columns: 1fr; gap: 6px; }
-.card { padding: 16px; display: grid; gap: 12px; cursor: pointer; }
+.card { padding: 16px; display: grid; gap: 12px; cursor: pointer; contain: layout style; }
 .card:hover, .hit:hover, .tile-btn:hover { border-color: var(--accent); background: var(--panel2); }
 .card .top { display: flex; gap: 14px; align-items: center; }
 .card .title { font-weight: 650; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -248,7 +248,7 @@ button .spin { width: 15px; height: 15px; flex: none; border: 2px solid rgba(255
 .gallery figure { margin: 0; background: var(--bg); border: var(--px) solid var(--line); cursor: zoom-in; }
 .gallery img { width: 100%; display: block; aspect-ratio: 16/9; object-fit: cover; }
 .gallery figcaption { padding: 6px 10px; font-size: 12.5px; color: var(--dim); }
-.vrow { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 10px 14px; margin-bottom: 8px; align-items: center; }
+.vrow { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 10px 14px; margin-bottom: 8px; align-items: center; contain: layout style paint; content-visibility: auto; contain-intrinsic-size: auto 62px; }
 
 /* ---- screenshots ---- */
 .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }

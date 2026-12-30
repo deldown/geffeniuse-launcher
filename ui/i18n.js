@@ -20,7 +20,7 @@ function addLocale(code, strings, patterns = []) {
     const known = new Map((LOCALES.en?.patterns ?? []).map(([re]) => [re.source, re]));
     for (const [src, out] of Object.entries(patterns)) if (known.has(src) && typeof out === "string" && out) compiled.push([known.get(src), out]);
   }
-  LOCALES[code] = { strings: own, patterns: compiled };
+  LOCALES[code] = { strings: own, patterns: compiled, cache: new Map() };
 }
 
 // Falls back to German when the file is missing or broken, so a bad translation never blocks the launcher.
@@ -41,11 +41,28 @@ function tr(text) {
   if (!loc || typeof text !== "string" || !text) return text;
   const hit = loc.strings[text];
   if (hit) return hit;
-  const t = text.trim();
-  if (t !== text && loc.strings[t]) return text.replace(t, loc.strings[t]);
-  for (const [re, build] of loc.patterns) {
-    const m = re.exec(text);
-    if (m) return typeof build === "string" ? fill(build, m.slice(1)) : build(...m.slice(1));
+  const cache = loc.cache;
+  if (cache) {
+    const cached = cache.get(text);
+    if (cached !== undefined) return cached;
   }
-  return text;
+  let out = text;
+  const t = text.trim();
+  if (t !== text && loc.strings[t]) {
+    out = text.replace(t, loc.strings[t]);
+  } else {
+    for (let i = 0; i < loc.patterns.length; i++) {
+      const [re, build] = loc.patterns[i];
+      const m = re.exec(text);
+      if (m) {
+        out = typeof build === "string" ? fill(build, m.slice(1)) : build(...m.slice(1));
+        break;
+      }
+    }
+  }
+  if (cache && text.length <= 512) {
+    if (cache.size >= 4000) cache.clear();
+    cache.set(text, out);
+  }
+  return out;
 }

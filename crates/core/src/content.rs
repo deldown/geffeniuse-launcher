@@ -62,27 +62,53 @@ fn dir_of(dirs: &Dirs, id: &str, kind: &str, world: Option<&str>) -> Result<Path
     })
 }
 
-async fn scan(dir: PathBuf, kind: &'static str, world: Option<String>, idx: &crate::mods::Index, groups: &crate::groups::Groups, out: &mut Vec<ContentFile>) {
-    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return };
-    while let Ok(Some(e)) = rd.next_entry().await {
-        let file = e.file_name().to_string_lossy().to_string();
-        if !pack_name_ok(&file) || !e.file_type().await.is_ok_and(|t| t.is_file()) {
+fn scan_sync(dir: PathBuf, kind: &'static str, world: Option<String>, idx: &crate::mods::Index, groups: &crate::groups::Groups, out: &mut Vec<ContentFile>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        if !pack_name_ok(&file) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let known = idx.get(base_name(&file));
+        let base = base_name(&file);
+        let known = idx.get(base);
         out.push(ContentFile {
             kind,
             enabled: !file.ends_with(DISABLED),
-            size: e.metadata().await.map_or(0, |m| m.len()),
+            size: e.metadata().map_or(0, |m| m.len()),
             title: known.map(|k| k.title.clone()),
             project_id: known.map(|k| k.project_id.clone()),
             icon: known.and_then(|k| k.icon.clone()),
             manual: known.is_some_and(|k| k.manual),
-            group: groups.get(base_name(&file)).cloned(),
+            group: groups.get(base).cloned(),
             world: world.clone(),
             file,
         });
     }
+}
+
+pub(crate) fn list_sync(dirs: &Dirs, id: &str, idx: &crate::mods::Index, groups: &crate::groups::Groups) -> Result<Vec<ContentFile>> {
+    if !valid_id(id) {
+        bail!("bad instance id");
+    }
+    let game = instance::game_dir(dirs, id);
+    let mut out = Vec::new();
+    scan_sync(game.join("resourcepacks"), "resourcepack", None, idx, groups, &mut out);
+    scan_sync(game.join("shaderpacks"), "shader", None, idx, groups, &mut out);
+    if let Ok(rd) = std::fs::read_dir(game.join("saves")) {
+        let mut seen = 0;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if seen >= MAX_WORLDS {
+                break;
+            }
+            if file_name_ok(&name) && crate::worlds::is_world(&e.path()) {
+                seen += 1;
+                scan_sync(e.path().join("datapacks"), "datapack", Some(name), idx, groups, &mut out);
+            }
+        }
+    }
+    out.sort_by_key(|c| base_name(&c.file).to_lowercase());
+    Ok(out)
 }
 
 /// Resource packs, shaders and the data packs of every world, sorted by name.
@@ -90,27 +116,33 @@ pub async fn list(dirs: &Dirs, id: &str) -> Result<Vec<ContentFile>> {
     if !valid_id(id) {
         bail!("bad instance id");
     }
-    let idx = read_index(dirs, id).await;
-    let groups = crate::groups::read(dirs, id).await;
-    let game = instance::game_dir(dirs, id);
-    let mut out = Vec::new();
-    scan(game.join("resourcepacks"), "resourcepack", None, &idx, &groups, &mut out).await;
-    scan(game.join("shaderpacks"), "shader", None, &idx, &groups, &mut out).await;
-    if let Ok(mut rd) = tokio::fs::read_dir(game.join("saves")).await {
-        let mut seen = 0;
-        while let Ok(Some(e)) = rd.next_entry().await {
-            let name = e.file_name().to_string_lossy().to_string();
-            if seen >= MAX_WORLDS {
-                break;
-            }
-            if file_name_ok(&name) && crate::worlds::is_world(&e.path()) {
-                seen += 1;
-                scan(e.path().join("datapacks"), "datapack", Some(name), &idx, &groups, &mut out).await;
-            }
-        }
+    let dirs = dirs.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let idx = crate::mods::read_index_sync(&dirs, &id);
+        let groups = crate::groups::read_sync(&dirs, &id);
+        list_sync(&dirs, &id, &idx, &groups)
+    })
+    .await?
+}
+
+/// Mods, content packs and missing manual files in one blocking disk pass sharing a single read of
+/// `mods.json` and `groups.json`.
+pub async fn list_bundle(dirs: &Dirs, id: &str) -> Result<(Vec<crate::mods::ModFile>, Vec<ContentFile>, Vec<crate::packs::ManualFile>)> {
+    if !valid_id(id) {
+        bail!("bad instance id");
     }
-    out.sort_by_key(|c| base_name(&c.file).to_lowercase());
-    Ok(out)
+    let dirs = dirs.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let idx = crate::mods::read_index_sync(&dirs, &id);
+        let groups = crate::groups::read_sync(&dirs, &id);
+        let mods = crate::mods::list_sync(&dirs, &id, &idx, &groups)?;
+        let packs = list_sync(&dirs, &id, &idx, &groups)?;
+        let missing = crate::packs::missing_sync(&dirs, &id);
+        Ok((mods, packs, missing))
+    })
+    .await?
 }
 
 async fn existing(dirs: &Dirs, id: &str, kind: &str, world: Option<&str>, file: &str) -> Result<PathBuf> {
@@ -160,8 +192,9 @@ pub async fn install(dirs: &Dirs, client: &reqwest::Client, inst: &Instance, kin
         bail!("unexpected pack file");
     }
     let job = Job { url: f.url.clone(), dest: dir.join(&f.filename), sha1: f.hashes.sha1.clone(), size: Some(f.size) };
-    download_one(client, &job).await?;
-    let info = modrinth::project(client, project_id).await.ok();
+    let (dl_res, info_res) = tokio::join!(download_one(client, &job), modrinth::project(client, project_id));
+    dl_res?;
+    let info = info_res.ok();
     let title = info.as_ref().map_or_else(|| f.filename.clone(), |p| p.title.clone());
     idx.insert(f.filename.clone(), Entry { project_id: project_id.to_string(), title: title.clone(), icon: info.and_then(|p| p.icon_url), manual: true });
     write_index(dirs, &inst.id, &idx).await?;
@@ -199,7 +232,7 @@ pub fn classify_zip(names: &[String]) -> Option<&'static str> {
 }
 
 fn zip_names(path: &std::path::Path) -> Result<Vec<String>> {
-    let z = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let z = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?))?;
     Ok(z.file_names().take(MAX_ZIP_ENTRIES).filter_map(std::result::Result::ok).map(std::borrow::Cow::into_owned).collect())
 }
 

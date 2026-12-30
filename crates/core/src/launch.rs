@@ -72,6 +72,9 @@ pub struct Prepared {
 }
 
 fn sub(s: &str, vars: &[(&str, String)]) -> String {
+    if !s.contains("${") {
+        return s.to_string();
+    }
     let mut out = s.to_string();
     for (k, v) in vars {
         out = out.replace(&format!("${{{k}}}"), v);
@@ -122,6 +125,7 @@ pub async fn prepare_slot(
                 }
             },
         };
+        let mut installer_java: Option<(u32, std::path::PathBuf)> = None;
         let vid = match inst.loader {
             Loader::Vanilla => inst.mc_version.clone(),
             Loader::Fabric | Loader::Quilt => {
@@ -136,22 +140,33 @@ pub async fn prepare_slot(
                 let preferred = inst.java_path.as_deref().or(settings.java_path.as_deref());
                 let comp = vanilla.java_version.as_ref().and_then(|j| j.component.clone());
                 let java = crate::java::find_or_install(client, major, comp.as_deref(), preferred, &dirs.runtimes(), |p| on_progress("java", p)).await?;
-                crate::loaders::install_forge_like(dirs, client, inst.loader, &inst.mc_version, &lv, &java).await?
+                let id = crate::loaders::install_forge_like(dirs, client, inst.loader, &inst.mc_version, &lv, &java).await?;
+                installer_java = Some((major, java));
+                id
             }
         };
         let v = mojang::resolve_version(dirs, client, &vid).await?;
         let game_dir = instance::game_dir(dirs, &inst.id);
-        tokio::fs::create_dir_all(&game_dir).await?;
-        let libs = mojang::install_version(dirs, client, &v, &game_dir, settings.parallel_downloads as usize, on_progress).await?;
-
         let natives_dir = natives_dir(dirs, &inst.id, slot);
-        let _ = tokio::fs::remove_dir_all(&natives_dir).await;
-        mojang::extract_natives(&libs, &natives_dir).await?;
-
         let major = v.java_version.as_ref().map_or(8, |j| j.major_version);
         let preferred = inst.java_path.as_deref().or(settings.java_path.as_deref());
         let comp = v.java_version.as_ref().and_then(|j| j.component.clone());
-        let java = crate::java::find_or_install(client, major, comp.as_deref(), preferred, &dirs.runtimes(), |p| on_progress("java", p)).await?;
+
+        let install_and_natives = async {
+            tokio::fs::create_dir_all(&game_dir).await?;
+            let libs = mojang::install_version(dirs, client, &v, &game_dir, settings.parallel_downloads as usize, on_progress).await?;
+            mojang::extract_natives(&libs, &natives_dir).await?;
+            Ok::<_, anyhow::Error>(libs)
+        };
+        let java_fut = async {
+            if let Some((found_major, path)) = installer_java {
+                if found_major == major {
+                    return Ok(path);
+                }
+            }
+            crate::java::find_or_install(client, major, comp.as_deref(), preferred, &dirs.runtimes(), |p| on_progress("java", p)).await
+        };
+        let (libs, java) = tokio::try_join!(install_and_natives, java_fut)?;
         Ok((v, game_dir, libs, natives_dir, java))
     };
     let ((v, game_dir, libs, natives_dir, java), account) = tokio::try_join!(files, account)?;

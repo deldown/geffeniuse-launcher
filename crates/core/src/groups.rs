@@ -18,11 +18,21 @@ pub fn base(file: &str) -> &str {
     file.strip_suffix(".disabled").unwrap_or(file)
 }
 
-pub async fn read(dirs: &Dirs, id: &str) -> Groups {
-    match tokio::fs::read(path(dirs, id)).await {
+pub fn read_sync(dirs: &Dirs, id: &str) -> Groups {
+    match std::fs::read(path(dirs, id)) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => Groups::new(),
     }
+}
+
+pub async fn read(dirs: &Dirs, id: &str) -> Groups {
+    let p = path(dirs, id);
+    tokio::task::spawn_blocking(move || match std::fs::read(p) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Err(_) => Groups::new(),
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn write(dirs: &Dirs, id: &str, groups: &Groups) -> Result<()> {

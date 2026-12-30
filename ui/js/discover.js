@@ -1,5 +1,25 @@
 "use strict";
 let disc = { source: "modrinth", query: "", hits: [], cache: new Map() };
+const packContentsCache = new Map();
+const packVersionsCache = new Map();
+function getPackVersions(source, project) {
+  const k = source + "|" + project, hit = packVersionsCache.get(k);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return Promise.resolve(hit.data);
+  return invoke(source === "curseforge" ? "curseforge_pack_versions" : "modrinth_pack_versions", { project }).then((data) => {
+    packVersionsCache.set(k, { data, at: Date.now() });
+    if (packVersionsCache.size > 20) packVersionsCache.delete(packVersionsCache.keys().next().value);
+    return data;
+  });
+}
+function getPackContents(source, project) {
+  const k = source + "|" + project, hit = packContentsCache.get(k);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return Promise.resolve(hit.data);
+  return invoke("modpack_contents", { source, project }).then((data) => {
+    packContentsCache.set(k, { data, at: Date.now() });
+    if (packContentsCache.size > 15) packContentsCache.delete(packContentsCache.keys().next().value);
+    return data;
+  });
+}
 async function viewDiscover(v) {
   const s = state.settings;
   const sources = [["modrinth", "Modrinth", s.modrinth_enabled], ["curseforge", "CurseForge", s.curseforge_enabled && (s.curseforge_key || s.curseforge_proxy !== false)]].filter((x) => x[2]);
@@ -18,18 +38,23 @@ async function viewDiscover(v) {
       disc.cache.set(key, { hits, at: Date.now() });
       if (disc.cache.size > 30) disc.cache.delete(disc.cache.keys().next().value);
       if (key === disc.source + "|" + q.value) paint(hits);
-    } catch (e) { results.replaceChildren(h("div", { class: "empty block" }, String(e))); }
+    } catch (e) { if (key === disc.source + "|" + q.value && results.isConnected) results.replaceChildren(h("div", { class: "empty block" }, String(e))); }
   };
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") run(true); });
+  const srcBtns = sources.map(([id, label]) => h("button", { "aria-pressed": String(disc.source === id), onclick: () => {
+    if (disc.source === id) return;
+    disc.source = id;
+    for (let idx = 0; idx < sources.length; idx++) srcBtns[idx].setAttribute("aria-pressed", String(sources[idx][0] === id));
+    run();
+  } }, label));
   v.append(h("div", { class: "head" }, h("h1", null, "Entdecken"),
     h("div", { class: "row" },
-      h("div", { class: "seg" }, sources.map(([id, label]) => h("button", { "aria-pressed": String(disc.source === id), onclick: () => { disc.source = id; render(); } }, label))),
+      h("div", { class: "seg" }, srcBtns),
       q, h("button", { class: "primary", onclick: () => run(true) }, "Suchen"))), results);
   if (disc.source) run();
 }
 function openProject(x) { state.project = { source: x.source, id: x.id, hit: x }; go("project"); }
 function hitRow(x) {
-  const fmt = new Intl.NumberFormat(undefined, { notation: "compact" });
   const preview = x.preview || null;
   const row = h("div", { class: "block hit" + (preview ? " preview-bg" : ""), tabindex: "0", role: "link", "aria-label": x.title, onclick: () => openProject(x) },
     preview ? h("img", { class: "preview-art", src: preview, alt: "", loading: "lazy", decoding: "async", referrerpolicy: "no-referrer" }) : null,
@@ -37,7 +62,7 @@ function hitRow(x) {
     h("div", { style: "min-width:0" },
       h("div", { class: "title" }, x.title, x.author ? h("span", { class: "dim small" }, "  von " + x.author) : null),
       h("div", { class: "desc" }, x.description),
-      h("div", { class: "small dim" }, fmt.format(x.downloads) + " Downloads")),
+      h("div", { class: "small dim" }, COMPACT_FMT.format(x.downloads) + " Downloads")),
     h("button", { class: "dlbtn", title: "Installieren", "aria-label": "Installieren", onclick: (e) => { e.stopPropagation(); installDialog(x); } }, icon("download")));
   row.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target === row) openProject(x); });
   return row;
@@ -66,16 +91,16 @@ async function viewProject(v) {
   }).catch((e) => { if (holder.isConnected) holder.replaceChildren(h("div", { class: "empty block" }, String(e))); });
 }
 async function buildProject(v, d, source, id, hit) {
-  const fmt = new Intl.NumberFormat(undefined, { notation: "compact" });
   const x = { source, id, title: d.title, icon: d.icon || hit?.icon || null };
   const modFor = state.project?.instanceId ? (await listInstances()).find((n) => n.id === state.project.instanceId) : null;
   const standalone = !!state.project?.from;
+  let installedSet = null;
   let installBtn = standalone ? null : h("button", { class: "primary btn-ic", onclick: () => installDialog(x) }, icon("download"), "Installieren");
   if (modFor) {
-    const installed = new Set((await call("list_content", { id: modFor.id })).map((m) => m.project_id).filter(Boolean));
-    const done = installed.has(source === "curseforge" ? "cf:" + id : id);
+    installedSet = new Set((await call("list_content", { id: modFor.id })).map((m) => m.project_id).filter(Boolean));
+    const done = installedSet.has(source === "curseforge" ? "cf:" + id : id);
     const kind = state.project?.kind || "mod";
-    installBtn = h("button", { class: "primary btn-ic", onclick: () => installMod(modFor, x, installBtn, installed, kind, state.addWorld || null) });
+    installBtn = h("button", { class: "primary btn-ic", onclick: () => installMod(modFor, x, installBtn, installedSet, kind, state.addWorld || null) });
     setInstallState(installBtn, done ? "done" : "idle");
   }
   const headerArt = d.gallery[0]?.full_url || d.gallery[0]?.url || hit?.preview || null;
@@ -86,56 +111,101 @@ async function buildProject(v, d, source, id, hit) {
       h("div", { class: "meta", style: "min-width:0" },
         h("h1", null, d.title), h("div", { class: "dim" }, d.summary),
         h("div", { class: "row", style: "gap:16px" },
-          h("span", { class: "stat" }, fmt.format(d.downloads) + " Downloads"),
-          d.followers != null ? h("span", { class: "stat" }, fmt.format(d.followers) + " Follower") : null,
+          h("span", { class: "stat" }, COMPACT_FMT.format(d.downloads) + " Downloads"),
+          d.followers != null ? h("span", { class: "stat" }, COMPACT_FMT.format(d.followers) + " Follower") : null,
           ...d.categories.slice(0, 5).map((c) => h("span", { class: "chip" }, c))))),
     installBtn));
   const modKind = (state.project?.kind || "mod") === "mod";
   const tabs = [["desc", "Beschreibung"], ...(d.gallery.length ? [["gallery", "Galerie"]] : []),
     ...(standalone ? [] : modFor ? (modKind ? [["deps", "Abhängigkeiten"]] : []) : [["mods", "Mods"], ["versions", "Versionen"]])];
-  const tab = tabs.some(([k]) => k === state.projectTab) ? state.projectTab : "desc";
+  let curTab = tabs.some(([k]) => k === state.projectTab) ? state.projectTab : "desc";
   const main = h("div", null);
   const body = h("div", { class: "proj" }, main);
-  v.append(h("div", { class: "row", style: "margin:16px 0" }, h("div", { class: "seg" }, tabs.map(([k, label]) =>
-    h("button", { "aria-pressed": String(tab === k), onclick: () => { state.projectTab = k; render(); } }, label)))), body);
-  if (tab === "desc") main.append(h("div", { class: "block md" }, d.body ? (d.body_format === "html" ? renderHtml(d.body) : renderMarkdown(d.body)) : h("p", { class: "dim" }, "Keine Beschreibung.")));
-  if (tab === "gallery") main.append(h("div", { class: "gallery" }, d.gallery.map((g) =>
-    h("figure", { onclick: () => openImageModal(g.full_url || g.url, g.title, g.title, { external: true, fallback: g.url }) },
-      mkImg(g.url, g.title), g.title ? h("figcaption", null, g.title) : null))));
-  if (tab === "deps") {
-    const list = await loadDeps(modFor, x);
-    const installedKeys = new Set((await call("list_content", { id: modFor.id })).map((m) => m.project_id).filter(Boolean));
-    const box = h("div", { class: "block" });
-    const paint = () => box.replaceChildren(...(list.length ? depItems(modFor, x, list, installedKeys, paint) : [h("p", { class: "dim", style: "padding:14px" }, "Dieser Mod braucht keine weiteren Mods.")]));
-    paint(); main.append(box);
-  }
-  if (tab === "mods") {
-    main.append(skeleton(5, 56));
-    invoke("modpack_contents", { source, project: id }).then((list) => {
-      const names = { mod: "Mods", resourcepack: "Ressourcenpakete", shader: "Shader", other: "Weiteres" };
-      const q = h("input", { type: "search", placeholder: "In diesem Modpack suchen …", "aria-label": "Suchen" });
-      const rows = h("div", null);
-      const paint = () => {
-        const term = q.value.trim().toLowerCase();
-        const shown = list.filter((e) => !term || e.title.toLowerCase().includes(term));
-        rows.replaceChildren(...(shown.length ? Object.keys(names).flatMap((k) => {
-          const g = shown.filter((e) => e.kind === k);
-          return g.length ? [h("h3", { class: "packgroup" }, names[k] + " · " + g.length), ...g.map((e) => packRow(e, source, id, d, x))] : [];
-        }) : [h("p", { class: "dim" }, "Nichts gefunden.")]));
-      };
-      q.addEventListener("input", paint);
+  const paneCache = new Map();
+  let tabSeq = 0;
+  const tabBtns = tabs.map(([k, label]) =>
+    h("button", { "aria-pressed": String(curTab === k), onclick: () => { if (curTab !== k) { state.projectTab = k; showTab(k); } } }, label));
+  const showTab = async (tab) => {
+    curTab = tab;
+    const seq = ++tabSeq;
+    for (let idx = 0; idx < tabs.length; idx++) tabBtns[idx].setAttribute("aria-pressed", String(tabs[idx][0] === tab));
+    if (paneCache.has(tab)) { main.replaceChildren(...paneCache.get(tab)); return; }
+    if (tab === "desc") {
+      const node = h("div", { class: "block md" }, d.body ? (d.body_format === "html" ? renderHtml(d.body) : renderMarkdown(d.body)) : h("p", { class: "dim" }, "Keine Beschreibung."));
+      paneCache.set(tab, [node]);
+      main.replaceChildren(node);
+      return;
+    }
+    if (tab === "gallery") {
+      const node = h("div", { class: "gallery" }, d.gallery.map((g) =>
+        h("figure", { onclick: () => openImageModal(g.full_url || g.url, g.title, g.title, { external: true, fallback: g.url }) },
+          mkImg(g.url, g.title), g.title ? h("figcaption", null, g.title) : null)));
+      paneCache.set(tab, [node]);
+      main.replaceChildren(node);
+      return;
+    }
+    if (tab === "deps") {
+      main.replaceChildren(skeleton(3, 56));
+      const list = await loadDeps(modFor, x);
+      if (seq !== tabSeq) return;
+      const installedKeys = installedSet || new Set((await call("list_content", { id: modFor.id })).map((m) => m.project_id).filter(Boolean));
+      const box = h("div", { class: "block" });
+      const paint = () => box.replaceChildren(...(list.length ? depItems(modFor, x, list, installedKeys, paint) : [h("p", { class: "dim", style: "padding:14px" }, "Dieser Mod braucht keine weiteren Mods.")]));
       paint();
-      main.replaceChildren(h("div", { class: "row", style: "margin-bottom:10px" }, q, h("span", { class: "dim small" }, list.length + " Einträge")), rows);
-    }).catch((e) => main.replaceChildren(h("div", { class: "empty block" }, String(e))));
-  }
-  if (tab === "versions") {
-    try {
-      const vs = await invoke(source === "curseforge" ? "curseforge_pack_versions" : "modrinth_pack_versions", { project: id });
-      main.append(...vs.slice(0, 60).map((vv) => h("div", { class: "block vrow" },
-        h("div", { style: "min-width:0" }, h("div", { class: "title" }, vv.name), h("div", { class: "small dim" }, [vv.game_versions.slice(-1)[0], vv.loaders.join(", ")].filter(Boolean).join(" · "))),
-        h("button", { class: "dlbtn sm", title: "Installieren", "aria-label": "Installieren", onclick: () => installDialog(x, vv.id) }, icon("download")))));
-    } catch (e) { main.append(h("div", { class: "empty block" }, String(e))); }
-  }
+      main.replaceChildren(box);
+      return;
+    }
+    if (tab === "mods") {
+      main.replaceChildren(skeleton(5, 56));
+      getPackContents(source, id).then((list) => {
+        if (seq !== tabSeq) return;
+        const names = { mod: "Mods", resourcepack: "Ressourcenpakete", shader: "Shader", other: "Weiteres" };
+        const order = Object.keys(names);
+        const prepared = list.map((e) => ({ e, lower: e.title.toLowerCase(), row: null }));
+        const q = h("input", { type: "search", placeholder: "In diesem Modpack suchen …", "aria-label": "Suchen" });
+        const rows = h("div", null);
+        const paint = () => {
+          const term = q.value.trim().toLowerCase();
+          const buckets = { mod: [], resourcepack: [], shader: [], other: [] };
+          let count = 0;
+          for (let idx = 0; idx < prepared.length; idx++) {
+            const p = prepared[idx];
+            if (term && !p.lower.includes(term)) continue;
+            if (!p.row) p.row = packRow(p.e, source, id, d, x);
+            (buckets[p.e.kind] || buckets.other).push(p.row);
+            count++;
+          }
+          if (!count) { rows.replaceChildren(h("p", { class: "dim" }, "Nichts gefunden.")); return; }
+          const out = [];
+          for (const k of order) {
+            const g = buckets[k];
+            if (g.length) { out.push(h("h3", { class: "packgroup" }, names[k] + " · " + g.length)); out.push(...g); }
+          }
+          rows.replaceChildren(...out);
+        };
+        q.addEventListener("input", paint);
+        paint();
+        const nodes = [h("div", { class: "row", style: "margin-bottom:10px" }, q, h("span", { class: "dim small" }, list.length + " Einträge")), rows];
+        paneCache.set(tab, nodes);
+        main.replaceChildren(...nodes);
+      }).catch((e) => { if (seq === tabSeq) main.replaceChildren(h("div", { class: "empty block" }, String(e))); });
+      return;
+    }
+    if (tab === "versions") {
+      main.replaceChildren(skeleton(5, 56));
+      try {
+        const vs = await getPackVersions(source, id);
+        if (seq !== tabSeq) return;
+        const nodes = vs.slice(0, 60).map((vv) => h("div", { class: "block vrow" },
+          h("div", { style: "min-width:0" }, h("div", { class: "title" }, vv.name), h("div", { class: "small dim" }, [vv.game_versions.slice(-1)[0], vv.loaders.join(", ")].filter(Boolean).join(" · "))),
+          h("button", { class: "dlbtn sm", title: "Installieren", "aria-label": "Installieren", onclick: () => installDialog(x, vv.id) }, icon("download"))));
+        paneCache.set(tab, nodes);
+        main.replaceChildren(...nodes);
+      } catch (e) { if (seq === tabSeq) main.replaceChildren(h("div", { class: "empty block" }, String(e))); }
+    }
+  };
+  v.append(h("div", { class: "row", style: "margin:16px 0" }, h("div", { class: "seg" }, tabBtns)), body);
+  await showTab(curTab);
   const chips = (list, max, render = (c) => h("span", { class: "chip" }, c)) => h("div", { class: "chips" }, list.slice(0, max).map(render), list.length > max ? h("span", { class: "chip dim" }, "+" + (list.length - max)) : null);
   const loaderChip = (l) => {
     const k = l.toLowerCase();
@@ -162,9 +232,13 @@ function packRow(e, source, packId, pack, packHit) {
 async function installDialog(x, preselect) {
   const body = h("div", { class: "dialog block" }, h("h2", null, x.title), h("p", { class: "dim" }, "Lade Versionen …"));
   openModal(body);
-  let versions;
-  try { versions = await invoke(x.source === "curseforge" ? "curseforge_pack_versions" : "modrinth_pack_versions", { project: x.id }); } catch (e) { closeModal(); toast(String(e), true); return; }
-  const pics = state.settings.version_pictures === false ? null : await loadVersionImages();
+  let versions, pics;
+  try {
+    [versions, pics] = await Promise.all([
+      getPackVersions(x.source, x.id),
+      state.settings.version_pictures === false ? Promise.resolve(null) : loadVersionImages(),
+    ]);
+  } catch (e) { closeModal(); toast(String(e), true); return; }
   const thumb = (vv) => () => {
     const mc = vv.game_versions.slice(-1)[0] || "", fam = familyOf(mc);
     const src = pics && /^\d+\.\d+/.test(mc) ? pics.byId.get(mc) || pics.byFamily.get(fam) || bundledImage(fam) : null;

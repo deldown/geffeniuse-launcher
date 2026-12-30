@@ -12,21 +12,27 @@ function shade(hex, f) {
   const c = [n >> 16, (n >> 8) & 255, n & 255].map((v) => Math.max(0, Math.min(255, Math.round(v * f))));
   return "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
 }
+const CUBE_CACHE = Object.create(null);
 function cube(loader, size = "") {
-  const NS = "http://www.w3.org/2000/svg";
-  const el = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
-  const base = CUBE_COLORS[loader] || CUBE_COLORS.stone;
-  const grass = loader === "vanilla";
-  const fills = { top: base, left: grass ? "#8a5f3a" : shade(base, 0.8), right: grass ? "#6d4a2c" : shade(base, 0.62) };
-  const svg = el("svg", { viewBox: "0 0 32 32", "shape-rendering": "crispEdges", class: "cube " + size, "aria-hidden": "true" });
-  for (const [name, pts] of Object.entries(FACES)) svg.append(el("polygon", { points: pts, fill: fills[name] }));
-  if (grass) {
-    svg.append(el("polygon", { points: "2,9 16,16 16,20 2,13", fill: shade(base, 0.82) }));
-    svg.append(el("polygon", { points: "30,9 16,16 16,20 30,13", fill: shade(base, 0.64) }));
+  const key = (CUBE_COLORS[loader] ? loader : "stone") + "|" + size;
+  let tmpl = CUBE_CACHE[key];
+  if (!tmpl) {
+    const NS = "http://www.w3.org/2000/svg";
+    const el = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
+    const base = CUBE_COLORS[loader] || CUBE_COLORS.stone;
+    const grass = loader === "vanilla";
+    const fills = { top: base, left: grass ? "#8a5f3a" : shade(base, 0.8), right: grass ? "#6d4a2c" : shade(base, 0.62) };
+    const svg = el("svg", { viewBox: "0 0 32 32", "shape-rendering": "crispEdges", class: "cube " + size, "aria-hidden": "true" });
+    for (const [name, pts] of Object.entries(FACES)) svg.appendChild(el("polygon", { points: pts, fill: fills[name] }));
+    if (grass) {
+      svg.appendChild(el("polygon", { points: "2,9 16,16 16,20 2,13", fill: shade(base, 0.82) }));
+      svg.appendChild(el("polygon", { points: "30,9 16,16 16,20 30,13", fill: shade(base, 0.64) }));
+    }
+    svg.appendChild(el("polyline", { points: "3,9.4 16,3 29,9.4", fill: "none", stroke: shade(base, 1.22), "stroke-width": 1 }));
+    for (const pts of Object.values(FACES)) svg.appendChild(el("polygon", { points: pts, fill: "none", stroke: shade(grass ? "#4a6f3a" : base, 0.38), "stroke-width": 1, "stroke-linejoin": "miter" }));
+    CUBE_CACHE[key] = tmpl = svg;
   }
-  svg.append(el("polyline", { points: "3,9.4 16,3 29,9.4", fill: "none", stroke: shade(base, 1.22), "stroke-width": 1 }));
-  for (const pts of Object.values(FACES)) svg.append(el("polygon", { points: pts, fill: "none", stroke: shade(grass ? "#4a6f3a" : base, 0.38), "stroke-width": 1, "stroke-linejoin": "miter" }));
-  return svg;
+  return tmpl.cloneNode(true);
 }
 function ago(ts) {
   if (!ts) return "Noch nie gespielt";
@@ -145,7 +151,14 @@ const SHADES = [1, 0.9, 0.8, 0.7, 0.6];
 function skinFigureNew(url, slim) {
   const wrap = h("div", { class: "skinwrap", "aria-hidden": "true" });
   const img = skinImage(url);
+  let disposed = false, frame = 0;
+  wrap.dispose = () => {
+    disposed = true;
+    img.removeEventListener("load", init);
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+  };
   const init = () => {
+    if (disposed) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = 230, H = 310, T = 8.4, MID = 16;
     const canvas = h("canvas", { class: "skincanvas", width: Math.round(W * dpr), height: Math.round(H * dpr) });
@@ -167,34 +180,66 @@ function skinFigureNew(url, slim) {
       const g = p.grow || 1;
       return { cx: p.c[0] / 8, cy: p.c[1] / 8 + MID, hx: (p.s[0] * g) / 2, hy: (p.s[1] * g) / 2, hz: (p.s[2] * g) / 2, uv: p.uv };
     });
-    let yaw = -24, pitch = 0, vYaw = 0, vPitch = 0, hop = 0, frame = 0, drag = null, spin = null;
+    // Precompute static face geometry once so draw() runs with zero per-frame object allocations.
+    const allFaces = [];
+    for (const b of boxes) {
+      const cy0 = b.cy - MID;
+      for (const [name, geometry] of Object.entries(FACE_GEOMETRY)) {
+        const [tl, tr, bl, n] = geometry(b.hx, b.hy, b.hz);
+        const uv = b.uv[name];
+        allFaces.push({
+          nx: n[0], ny: n[1], nz: n[2],
+          mx: b.cx + n[0] * b.hx, my: cy0 + n[1] * b.hy, mz: n[2] * b.hz,
+          x0: b.cx + tl[0], y0: cy0 + tl[1], z0: tl[2],
+          x1: b.cx + tr[0], y1: cy0 + tr[1], z1: tr[2],
+          x2: b.cx + bl[0], y2: cy0 + bl[1], z2: bl[2],
+          sx: uv[0], sy: uv[1], tw: uv[2], th: uv[3],
+          invW: 1 / uv[2], invH: 1 / uv[3],
+          depth: 0, shade: 0,
+          px0: 0, py0: 0, px1: 0, py1: 0, px2: 0, py2: 0,
+        });
+      }
+    }
+    const visible = [];
+    const LX = LIGHT[0], LY = LIGHT[1], LZ = LIGHT[2], MAX_SHADE = SHADES.length - 1;
+    let yaw = -24, pitch = 0, vYaw = 0, vPitch = 0, hop = 0, drag = null, spin = null;
     const draw = () => {
       const ya = (yaw * Math.PI) / 180, pa = (pitch * Math.PI) / 180;
       const cy = Math.cos(ya), sy = Math.sin(ya), cp = Math.cos(pa), sp = Math.sin(pa);
-      const rot = (x, y, z) => { const x1 = x * cy + z * sy, z1 = -x * sy + z * cy; return [x1, y * cp - z1 * sp, y * sp + z1 * cp]; };
-      const faces = [];
-      for (const b of boxes) {
-        for (const [name, geometry] of Object.entries(FACE_GEOMETRY)) {
-          const [tl, tr, bl, n] = geometry(b.hx, b.hy, b.hz);
-          const normal = rot(...n);
-          if (normal[2] <= 0.001) continue;
-          const at = (v) => rot(b.cx + v[0], b.cy - MID + v[1], v[2]);
-          const centre = rot(b.cx + n[0] * b.hx, b.cy - MID + n[1] * b.hy, n[2] * b.hz);
-          const light = normal[0] * LIGHT[0] + normal[1] * LIGHT[1] + normal[2] * LIGHT[2];
-          faces.push({ depth: centre[2], p: [at(tl), at(tr), at(bl)], uv: b.uv[name], shade: Math.max(0, Math.min(SHADES.length - 1, Math.round((1 - Math.max(0, light)) * 3.2))) });
-        }
+      let visLen = 0;
+      for (let i = 0; i < allFaces.length; i++) {
+        const f = allFaces[i];
+        const nx1 = f.nx * cy + f.nz * sy;
+        const nz1 = -f.nx * sy + f.nz * cy;
+        const nzz = f.ny * sp + nz1 * cp;
+        if (nzz <= 0.001) continue;
+        const nyy = f.ny * cp - nz1 * sp;
+        const mz1 = -f.mx * sy + f.mz * cy;
+        f.depth = f.my * sp + mz1 * cp;
+        const light = nx1 * LX + nyy * LY + nzz * LZ;
+        const sh = Math.round((1 - (light > 0 ? light : 0)) * 3.2);
+        f.shade = sh < 0 ? 0 : sh > MAX_SHADE ? MAX_SHADE : sh;
+        f.px0 = f.x0 * cy + f.z0 * sy;
+        f.py0 = f.y0 * cp - (-f.x0 * sy + f.z0 * cy) * sp;
+        f.px1 = f.x1 * cy + f.z1 * sy;
+        f.py1 = f.y1 * cp - (-f.x1 * sy + f.z1 * cy) * sp;
+        f.px2 = f.x2 * cy + f.z2 * sy;
+        f.py2 = f.y2 * cp - (-f.x2 * sy + f.z2 * cy) * sp;
+        // Insertion sort by depth: at most ~36 visible faces, zero comparator or temp array allocs.
+        let j = visLen++;
+        while (j > 0 && visible[j - 1].depth > f.depth) { visible[j] = visible[j - 1]; j--; }
+        visible[j] = f;
       }
-      faces.sort((a, b) => a.depth - b.depth);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       const k = T * dpr, ox = (W / 2) * dpr, oy = (H / 2 - 4) * dpr - hop * dpr;
-      for (const f of faces) {
-        const [sx, sy2, tw, th] = f.uv;
-        const [p0, p1, p2] = f.p;
-        const ux = (p1[0] - p0[0]) / tw, uy = (p1[1] - p0[1]) / tw, vx = (p2[0] - p0[0]) / th, vy = (p2[1] - p0[1]) / th;
-        ctx.setTransform(ux * k, uy * k, vx * k, vy * k, ox + p0[0] * k, oy + p0[1] * k);
+      for (let i = 0; i < visLen; i++) {
+        const f = visible[i];
+        const ux = (f.px1 - f.px0) * f.invW, uy = (f.py1 - f.py0) * f.invW;
+        const vx = (f.px2 - f.px0) * f.invH, vy = (f.py2 - f.py0) * f.invH;
+        ctx.setTransform(ux * k, uy * k, vx * k, vy * k, ox + f.px0 * k, oy + f.py0 * k);
         // A hair larger than the face, so neighbouring faces leave no seam.
-        ctx.drawImage(textures[f.shade], sx, sy2, tw, th, 0, 0, tw + 0.1, th + 0.1);
+        ctx.drawImage(textures[f.shade], f.sx, f.sy, f.tw, f.th, 0, 0, f.tw + 0.1, f.th + 0.1);
       }
     };
     const tick = (now) => {

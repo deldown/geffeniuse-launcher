@@ -55,69 +55,77 @@ fn pairs(dirs: &Dirs, inst: &Instance) -> Vec<Pair> {
     ]
 }
 
-async fn small(path: &Path) -> Option<Vec<u8>> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
+fn small_sync(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    tokio::fs::read(path).await.ok()
+    std::fs::read(path).ok()
 }
 
-async fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
+        std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
 /// Shared settings into the modpack, before it starts. Returns the file names that changed.
 pub async fn push_to_instance(dirs: &Dirs, inst: &Instance) -> Result<Vec<String>> {
-    let mut changed = Vec::new();
-    for p in pairs(dirs, inst) {
-        let Some(shared) = small(&p.shared).await else { continue };
-        let current = small(&p.instance).await;
-        let next = if p.text {
-            let base = current.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-            merge(&base, &String::from_utf8_lossy(&shared)).into_bytes()
-        } else {
-            shared
-        };
-        if current.as_deref() == Some(next.as_slice()) {
-            continue;
-        }
-        if let Some(old) = &current {
-            let backup = p.instance.with_extension("geffeniuse-backup");
-            if tokio::fs::metadata(&backup).await.is_err() {
-                let _ = tokio::fs::write(&backup, old).await;
+    let list = pairs(dirs, inst);
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for p in list {
+            let Some(shared) = small_sync(&p.shared) else { continue };
+            let current = small_sync(&p.instance);
+            let next = if p.text {
+                let base = current.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+                merge(&base, &String::from_utf8_lossy(&shared)).into_bytes()
+            } else {
+                shared
+            };
+            if current.as_deref() == Some(next.as_slice()) {
+                continue;
             }
+            if let Some(old) = &current {
+                let backup = p.instance.with_extension("geffeniuse-backup");
+                if std::fs::metadata(&backup).is_err() {
+                    let _ = std::fs::write(&backup, old);
+                }
+            }
+            write_sync(&p.instance, &next)?;
+            changed.push(p.instance.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         }
-        write(&p.instance, &next).await?;
-        changed.push(p.instance.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-    }
-    Ok(changed)
+        Ok(changed)
+    })
+    .await?
 }
 
 /// The modpack's settings into the shared ones, after it ended.
 pub async fn pull_from_instance(dirs: &Dirs, inst: &Instance) -> Result<Vec<String>> {
-    let mut changed = Vec::new();
-    for p in pairs(dirs, inst) {
-        let Some(mine) = small(&p.instance).await else { continue };
-        let shared = small(&p.shared).await;
-        let next = if p.text {
-            let base = shared.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-            merge(&base, &String::from_utf8_lossy(&mine)).into_bytes()
-        } else {
-            mine
-        };
-        if shared.as_deref() != Some(next.as_slice()) {
-            write(&p.shared, &next).await?;
-            changed.push(p.shared.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let list = pairs(dirs, inst);
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for p in list {
+            let Some(mine) = small_sync(&p.instance) else { continue };
+            let shared = small_sync(&p.shared);
+            let next = if p.text {
+                let base = shared.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+                merge(&base, &String::from_utf8_lossy(&mine)).into_bytes()
+            } else {
+                mine
+            };
+            if shared.as_deref() != Some(next.as_slice()) {
+                write_sync(&p.shared, &next)?;
+                changed.push(p.shared.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            }
         }
-    }
-    Ok(changed)
+        Ok(changed)
+    })
+    .await?
 }
 
 #[cfg(test)]

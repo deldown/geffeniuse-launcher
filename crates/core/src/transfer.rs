@@ -32,9 +32,8 @@ impl Format {
     }
 }
 
-/// Copies files and folders, never following symbolic links.
-fn copy_dir(from: &Path, to: &Path, skip_top: &[&str]) -> Result<()> {
-    std::fs::create_dir_all(to)?;
+fn collect_copy(from: &Path, to: &Path, skip_top: &[&str], dirs_out: &mut Vec<PathBuf>, files_out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    dirs_out.push(to.to_path_buf());
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let name = e.file_name();
@@ -43,12 +42,46 @@ fn copy_dir(from: &Path, to: &Path, skip_top: &[&str]) -> Result<()> {
         }
         let kind = e.file_type()?;
         if kind.is_dir() {
-            copy_dir(&e.path(), &to.join(&name), &[])?;
+            collect_copy(&e.path(), &to.join(&name), &[], dirs_out, files_out)?;
         } else if kind.is_file() {
-            std::fs::copy(e.path(), to.join(&name))?;
+            files_out.push((e.path(), to.join(&name)));
         }
     }
     Ok(())
+}
+
+/// Copies files and folders in parallel, never following symbolic links.
+fn copy_dir(from: &Path, to: &Path, skip_top: &[&str]) -> Result<()> {
+    let (mut dirs_to_create, mut files_to_copy) = (Vec::new(), Vec::new());
+    collect_copy(from, to, skip_top, &mut dirs_to_create, &mut files_to_copy)?;
+    for d in dirs_to_create {
+        std::fs::create_dir_all(d)?;
+    }
+    if files_to_copy.len() < 16 {
+        for (src, dst) in files_to_copy {
+            std::fs::copy(src, dst)?;
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(files_to_copy.len());
+    let chunk = files_to_copy.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files_to_copy
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || -> Result<()> {
+                    for (src, dst) in slice {
+                        std::fs::copy(src, dst)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().map_err(|_| anyhow::anyhow!("copy worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 /// A full copy of the modpack (mods, worlds, settings) under a new name.
@@ -95,21 +128,37 @@ fn collect(dir: &Path, prefix: &str, skip_top: &[&str], out: &mut Vec<(PathBuf, 
 }
 
 fn write_zip(dest: &Path, extra: Vec<(String, Vec<u8>)>, files: Vec<(PathBuf, String)>) -> Result<()> {
+    use std::io::{BufWriter, Read, Write};
     use zip::write::SimpleFileOptions;
     let part = dest.with_extension("part");
-    let mut z = zip::ZipWriter::new(std::fs::File::create(&part)?);
+    let writer = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&part)?);
+    let mut z = zip::ZipWriter::new(writer);
+    let mut buf = vec![0u8; 256 * 1024];
     for (name, bytes) in extra {
-        z.start_file(name, SimpleFileOptions::default())?;
-        std::io::Write::write_all(&mut z, &bytes)?;
+        z.start_file(name, SimpleFileOptions::default().compression_level(Some(1)))?;
+        z.write_all(&bytes)?;
     }
     for (src, name) in files {
         let size = std::fs::metadata(&src)?.len();
         let stored = src.extension().and_then(|e| e.to_str()).is_some_and(|e| STORED.contains(&e.to_ascii_lowercase().as_str()));
-        let method = if stored { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
-        z.start_file(name, SimpleFileOptions::default().compression_method(method).large_file(size >= u64::from(u32::MAX)))?;
-        std::io::copy(&mut std::fs::File::open(&src)?, &mut z)?;
+        let opts = if stored {
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+        } else {
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1))
+        };
+        z.start_file(name, opts.large_file(size >= u64::from(u32::MAX)))?;
+        let mut r = std::fs::File::open(&src)?;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            z.write_all(&buf[..n])?;
+        }
     }
-    z.finish()?;
+    let mut w = z.finish()?;
+    w.flush()?;
+    drop(w);
     std::fs::rename(part, dest)?;
     Ok(())
 }
@@ -172,17 +221,26 @@ pub async fn export(dirs: &Dirs, client: &reqwest::Client, id: &str, format: For
         let _ = instance::save(dirs, &inst).await;
     }
     let game = instance::game_dir(dirs, id);
-    let (mut extra, mut files) = (Vec::new(), Vec::new());
-    match format {
+    let (mut extra, files) = match format {
         Format::Zip => {
-            extra.push(("instance.json".to_string(), tokio::fs::read(dirs.instance(id).join("instance.json")).await?));
-            collect(&game, "minecraft", &NOT_EXPORTED, &mut files)?;
+            let inst_json = tokio::fs::read(dirs.instance(id).join("instance.json")).await?;
+            let g = game.clone();
+            let files = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, String)>> {
+                let mut out = Vec::new();
+                collect(&g, "minecraft", &NOT_EXPORTED, &mut out)?;
+                Ok(out)
+            })
+            .await??;
+            (vec![("instance.json".to_string(), inst_json)], files)
         }
         Format::Mrpack => {
             let mods = crate::mods::mods_dir(dirs, id);
-            let mut hashes = HashMap::new();
-            for m in crate::mods::list(dirs, id).await?.into_iter().filter(|m| m.enabled) {
-                hashes.insert(crate::download::sha1_file(&mods.join(&m.file)).await?, m.file);
+            let enabled_mods: Vec<String> = crate::mods::list(dirs, id).await?.into_iter().filter(|m| m.enabled).map(|m| m.file).collect();
+            let paths: Vec<PathBuf> = enabled_mods.iter().map(|f| mods.join(f)).collect();
+            let hashed = crate::download::sha1_files(paths).await;
+            let mut hashes = HashMap::with_capacity(enabled_mods.len());
+            for (file, (_, res)) in enabled_mods.into_iter().zip(hashed) {
+                hashes.insert(res?, file);
             }
             let known = modrinth::versions_by_hash(client, &hashes.keys().cloned().collect::<Vec<_>>()).await.unwrap_or_default();
             let mut linked = Vec::new();
@@ -193,17 +251,25 @@ pub async fn export(dirs: &Dirs, client: &reqwest::Client, id: &str, format: For
                     skipped.insert(format!("overrides/mods/{file}"));
                 }
             }
-            extra.push(("modrinth.index.json".into(), mrpack_index(&inst, linked)?));
-            collect(&mods, "overrides/mods", &[], &mut files)?;
-            files.retain(|(_, name)| !skipped.contains(name));
-            for folder in SHARED_FOLDERS {
-                collect(&game.join(folder), &format!("overrides/{folder}"), &[], &mut files)?;
-            }
-            if game.join("options.txt").is_file() {
-                files.push((game.join("options.txt"), "overrides/options.txt".into()));
-            }
+            let idx_bytes = mrpack_index(&inst, linked)?;
+            let g = game.clone();
+            let files = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, String)>> {
+                let mut out = Vec::new();
+                collect(&mods, "overrides/mods", &[], &mut out)?;
+                out.retain(|(_, name)| !skipped.contains(name));
+                for folder in SHARED_FOLDERS {
+                    collect(&g.join(folder), &format!("overrides/{folder}"), &[], &mut out)?;
+                }
+                if g.join("options.txt").is_file() {
+                    out.push((g.join("options.txt"), "overrides/options.txt".into()));
+                }
+                Ok(out)
+            })
+            .await??;
+            (vec![("modrinth.index.json".into(), idx_bytes)], files)
         }
-    }
+    };
+    let _ = &mut extra;
     let dest = dest.to_path_buf();
     tokio::task::spawn_blocking(move || write_zip(&dest, extra, files)).await?
 }

@@ -30,12 +30,18 @@ pub(crate) async fn list_accounts(app: State<'_, App>) -> R<Vec<AccountEntry>> {
     Ok(account_entries(&app.dirs).await)
 }
 
-/// Fetches missing or stale skins for every stored account (one request each, cached six hours).
+/// Fetches missing or stale skins for every stored account concurrently (one request each, cached six hours).
 #[tauri::command]
 pub(crate) async fn refresh_account_skins(app: State<'_, App>) -> R<Vec<AccountEntry>> {
-    for a in core::auth::load(&app.dirs).await {
-        let _ = core::skin::ensure(&app.dirs, &app.http, &a.uuid).await;
+    let accounts = core::auth::load(&app.dirs).await;
+    let mut set = tokio::task::JoinSet::new();
+    for a in accounts {
+        let (dirs, http, uuid) = (app.dirs.clone(), app.http.clone(), a.uuid);
+        set.spawn(async move {
+            let _ = core::skin::ensure(&dirs, &http, &uuid).await;
+        });
     }
+    while set.join_next().await.is_some() {}
     Ok(account_entries(&app.dirs).await)
 }
 

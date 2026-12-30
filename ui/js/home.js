@@ -1,10 +1,13 @@
 "use strict";
 async function viewHome(v) {
-  const list = await listInstances();
-  const me = state.player || (state.player = await call("player_info"));
-  state.instances = list;
   const st = state.settings;
-  const recentPlays = st.home_recent > 0 ? await invoke("recent_play", { limit: st.home_recent }).catch(() => []) : [];
+  const [list, me, recentPlays] = await Promise.all([
+    listInstances(),
+    state.player ? Promise.resolve(state.player) : call("player_info").then((p) => (state.player = p)),
+    st.home_recent > 0 ? listRecent(st.home_recent) : Promise.resolve([]),
+  ]);
+  state.instances = list;
+  const instById = new Map(list.map((x) => [x.id, x]));
   const recent = [...list].sort((a, b) => (b.last_played || 0) - (a.last_played || 0));
   const skin = state.settings.skin_figure === false ? null : skinFigure(me.skin || DEFAULT_SKIN, me.slim);
   const hero = h("section", { class: "hero" }, h("div", { class: "bolt", "aria-hidden": "true" }), h("div", { class: "fall", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i"), h("i")),
@@ -19,7 +22,7 @@ async function viewHome(v) {
   v.append(hero);
   const tile = (glyph, title, sub, fn) => h("button", { class: "tile-btn block", onclick: fn }, h("span", { class: "slot" }, icon(glyph)), h("div", null, h("div", { class: "t" }, title), h("div", { class: "s" }, sub)));
   const nothingElse = !(st.home_modpacks !== false && recent.length) && !(st.home_recent > 0);
-  if (recentPlays.length) v.append(h("h2", null, "Zuletzt gespielt"), h("div", { class: "recentgrid" }, recentPlays.map((r) => recentCard(r, list))));
+  if (recentPlays.length) v.append(h("h2", null, "Zuletzt gespielt"), h("div", { class: "recentgrid" }, recentPlays.map((r) => recentCard(r, instById))));
   if (st.home_actions === true || !list.length || nothingElse) v.append(h("div", { class: "quick" },
     tile("plus", "Neues Modpack", "Vanilla, Fabric, Quilt, Forge, NeoForge", createDialog),
     tile("discover", "Modpacks entdecken", "Modrinth und CurseForge", () => go("discover")),
@@ -27,8 +30,8 @@ async function viewHome(v) {
   if (st.home_modpacks !== false && recent.length) v.append(h("h2", null, "Deine Modpacks"), h("div", { class: "grid" }, recent.slice(0, 6).map(instanceCard)));
   v.append(h("div", { class: "homefoot" }, h("button", { class: "ghost small support", onclick: () => openUrl(KOFI) }, "♥ Geffeniuse unterstützen")), h("p", { class: "disclaimer" }, "NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT."));
 }
-function recentCard(r, instances) {
-  const i = instances.find((x) => x.id === r.instance_id);
+function recentCard(r, instById) {
+  const i = instById.get(r.instance_id);
   const pic = r.picture
     ? h("img", { class: "rpic", src: r.picture, alt: "", width: 52, height: 52 })
     : h("span", { class: "rpic ph" }, r.kind === "world" ? cube("vanilla") : icon("server"));

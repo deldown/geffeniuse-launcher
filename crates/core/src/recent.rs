@@ -42,13 +42,18 @@ pub fn remember_server(dirs: &Dirs, id: &str, addr: &str) {
     if !crate::paths::valid_id(id) || !crate::launch::server_addr_ok(addr) {
         return;
     }
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let path = servers_file(dirs, id);
     let mut list: Vec<(String, u64)> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.retain(|(a, _)| a != addr);
     list.insert(0, (addr.to_string(), crate::running::now()));
     list.truncate(5);
     if let Ok(b) = serde_json::to_vec(&list) {
-        let _ = std::fs::write(path, b);
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -152,7 +157,7 @@ fn same_server(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-fn scan(dirs: &Dirs, inst: &Instance) -> Vec<Recent> {
+fn scan(dirs: &Dirs, inst: &Instance) -> Vec<(Recent, Option<std::path::PathBuf>)> {
     let game = instance::game_dir(dirs, &inst.id);
     let mut out = Vec::new();
     let item = |kind, target: String, when| Recent {
@@ -168,25 +173,23 @@ fn scan(dirs: &Dirs, inst: &Instance) -> Vec<Recent> {
     };
     if let Ok(rd) = std::fs::read_dir(game.join("saves")) {
         for e in rd.flatten().take(200) {
-            let name = e.file_name().to_string_lossy().to_string();
-            if file_name_ok(&name) && crate::worlds::is_world(&e.path()) {
-                let mut r = item("world", name, secs(&e.path().join("level.dat")));
-                let icon = e.path().join("icon.png");
-                if std::fs::metadata(&icon).is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE) {
-                    r.picture = std::fs::read(icon).ok().map(|b| data_url(&b));
-                }
-                out.push(r);
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            if file_name_ok(&name) && crate::worlds::is_world(&path) {
+                let r = item("world", name, secs(&path.join("level.dat")));
+                // Defer reading and base64-encoding icon.png until after sorting and truncating to `limit`.
+                out.push((r, Some(path.join("icon.png"))));
             }
         }
     }
     let played: Vec<(String, u64)> = std::fs::read(servers_file(dirs, &inst.id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     for (addr, when) in played {
-        out.push(item("server", addr, when));
+        out.push((item("server", addr, when), None));
     }
     let options = game.join("options.txt");
     if let Some(addr) = std::fs::read_to_string(&options).ok().as_deref().and_then(last_server) {
-        if !out.iter().any(|r| r.kind == "server" && r.target == addr) {
-            out.push(item("server", addr, secs(&options)));
+        if !out.iter().any(|(r, _)| r.kind == "server" && r.target == addr) {
+            out.push((item("server", addr, secs(&options)), None));
         }
     }
     out
@@ -194,30 +197,41 @@ fn scan(dirs: &Dirs, inst: &Instance) -> Vec<Recent> {
 
 /// Newest first; a world or server that was played in several modpacks shows up once per modpack.
 pub async fn list(dirs: &Dirs, limit: usize) -> Result<Vec<Recent>> {
-    let instances = instance::list(dirs).await?;
-    let scan_dirs = dirs.clone();
-    let mut all = tokio::task::spawn_blocking(move || instances.iter().flat_map(|i| scan(&scan_dirs, i)).collect::<Vec<_>>()).await?;
-    all.sort_by_key(|r| std::cmp::Reverse(r.when));
-    all.truncate(limit.min(12));
     let dirs = dirs.clone();
-    // Server pictures live in servers.dat; only the few that are shown are looked up.
-    let all = tokio::task::spawn_blocking(move || {
-        for r in all.iter_mut().filter(|r| r.kind == "server") {
-            let file = instance::game_dir(&dirs, &r.instance_id).join("servers.dat");
-            if !std::fs::metadata(&file).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-                continue;
-            }
-            let found = std::fs::read(file).ok().map(|b| server_icons(&b)).and_then(|l| l.into_iter().find(|(ip, _)| same_server(ip, &r.target)));
-            if let Some((_, icon)) = found {
-                if icon.len() <= 300_000 && icon.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
-                    r.picture = Some(format!("data:image/png;base64,{icon}"));
+    tokio::task::spawn_blocking(move || -> Result<Vec<Recent>> {
+        let instances = instance::list_sync(&dirs)?;
+        let mut all: Vec<(Recent, Option<std::path::PathBuf>)> = instances.iter().flat_map(|i| scan(&dirs, i)).collect();
+        all.sort_by_key(|(r, _)| std::cmp::Reverse(r.when));
+        all.truncate(limit.min(12));
+        // Only load pictures for the handful of entries that are actually displayed, and cache
+        // parsed `servers.dat` per instance so multiple servers from one pack parse it once.
+        let mut server_dat_cache: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(all.len());
+        for (mut r, world_icon) in all {
+            if let Some(icon) = world_icon {
+                if std::fs::metadata(&icon).is_ok_and(|m| m.is_file() && m.len() <= MAX_PICTURE) {
+                    r.picture = std::fs::read(icon).ok().map(|b| data_url(&b));
+                }
+            } else if r.kind == "server" {
+                let icons = server_dat_cache.entry(r.instance_id.clone()).or_insert_with(|| {
+                    let file = instance::game_dir(&dirs, &r.instance_id).join("servers.dat");
+                    if std::fs::metadata(&file).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
+                        std::fs::read(file).ok().map(|b| server_icons(&b)).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                if let Some((_, icon)) = icons.iter().find(|(ip, _)| same_server(ip, &r.target)) {
+                    if icon.len() <= 300_000 && icon.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+                        r.picture = Some(format!("data:image/png;base64,{icon}"));
+                    }
                 }
             }
+            out.push(r);
         }
-        all
+        Ok(out)
     })
-    .await?;
-    Ok(all)
+    .await?
 }
 
 #[cfg(test)]

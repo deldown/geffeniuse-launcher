@@ -1,10 +1,11 @@
-use crate::download::{download_one, pack_host_allowed, Job};
+use crate::download::{download_all, pack_host_allowed, sha1_files, Job};
 use crate::instance::{self, Instance, Loader};
 use crate::modrinth;
 use crate::paths::{base_name, file_name_ok, has_extension, valid_id, Dirs, DISABLED};
 use anyhow::{bail, Context, Result};
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 const MAX_MOD_BYTES: u64 = 256 * 1024 * 1024;
@@ -51,11 +52,17 @@ fn index_path(dirs: &Dirs, id: &str) -> PathBuf {
     dirs.instance(id).join("mods.json")
 }
 
-pub(crate) async fn read_index(dirs: &Dirs, id: &str) -> Index {
-    match tokio::fs::read(index_path(dirs, id)).await {
+pub(crate) fn read_index_sync(dirs: &Dirs, id: &str) -> Index {
+    match std::fs::read(index_path(dirs, id)) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => Index::new(),
     }
+}
+
+pub(crate) async fn read_index(dirs: &Dirs, id: &str) -> Index {
+    let dirs = dirs.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || read_index_sync(&dirs, &id)).await.unwrap_or_default()
 }
 
 pub(crate) async fn write_index(dirs: &Dirs, id: &str, idx: &Index) -> Result<()> {
@@ -70,33 +77,46 @@ fn mod_name_ok(file: &str) -> bool {
     file_name_ok(file) && has_extension(file, "jar")
 }
 
-pub async fn list(dirs: &Dirs, id: &str) -> Result<Vec<ModFile>> {
+pub(crate) fn list_sync(dirs: &Dirs, id: &str, idx: &Index, groups: &crate::groups::Groups) -> Result<Vec<ModFile>> {
     if !valid_id(id) {
         bail!("bad instance id");
     }
-    let idx = read_index(dirs, id).await;
-    let groups = crate::groups::read(dirs, id).await;
     let mut out = Vec::new();
-    let Ok(mut rd) = tokio::fs::read_dir(mods_dir(dirs, id)).await else { return Ok(out) };
-    while let Some(e) = rd.next_entry().await? {
-        let file = e.file_name().to_string_lossy().to_string();
-        if !mod_name_ok(&file) || !e.file_type().await.is_ok_and(|t| t.is_file()) {
+    let Ok(rd) = std::fs::read_dir(mods_dir(dirs, id)) else { return Ok(out) };
+    for e in rd.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        if !mod_name_ok(&file) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let known = idx.get(base_name(&file));
+        let base = base_name(&file);
+        let known = idx.get(base);
         out.push(ModFile {
             enabled: !file.ends_with(DISABLED),
-            size: e.metadata().await.map_or(0, |m| m.len()),
+            size: e.metadata().map_or(0, |m| m.len()),
             title: known.map(|k| k.title.clone()),
             project_id: known.map(|k| k.project_id.clone()),
             icon: known.and_then(|k| k.icon.clone()),
             manual: known.is_some_and(|k| k.manual),
-            group: groups.get(base_name(&file)).cloned(),
+            group: groups.get(base).cloned(),
             file,
         });
     }
     out.sort_by_key(|m| base_name(&m.file).to_lowercase());
     Ok(out)
+}
+
+pub async fn list(dirs: &Dirs, id: &str) -> Result<Vec<ModFile>> {
+    if !valid_id(id) {
+        bail!("bad instance id");
+    }
+    let dirs = dirs.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let idx = read_index_sync(&dirs, &id);
+        let groups = crate::groups::read_sync(&dirs, &id);
+        list_sync(&dirs, &id, &idx, &groups)
+    })
+    .await?
 }
 
 async fn existing(dirs: &Dirs, id: &str, file: &str) -> Result<PathBuf> {
@@ -134,34 +154,47 @@ pub async fn remove(dirs: &Dirs, id: &str, file: &str) -> Result<()> {
 /// name and logo. Returns how many files were newly recognised.
 pub async fn identify(dirs: &Dirs, client: &reqwest::Client, id: &str) -> Result<usize> {
     const BATCH: usize = 300;
-    const MAX_ROUNDS: usize = 10;
+    const MAX_FILES: usize = 3000;
     let mut idx = read_index(dirs, id).await;
+    let dir = mods_dir(dirs, id);
+    let unknown: Vec<PathBuf> = list(dirs, id)
+        .await?
+        .into_iter()
+        .filter(|m| m.size <= MAX_MOD_BYTES && !idx.contains_key(base_name(&m.file)))
+        .take(MAX_FILES)
+        .map(|m| dir.join(&m.file))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(0);
+    }
+    let hashed = sha1_files(unknown).await;
+    let mut by_hash = BTreeMap::new();
+    for (path, res) in hashed {
+        if let (Ok(h), Some(name)) = (res, path.file_name().and_then(|n| n.to_str())) {
+            by_hash.insert(h, base_name(name).to_string());
+        }
+    }
+    if by_hash.is_empty() {
+        return Ok(0);
+    }
+    let all_hashes: Vec<String> = by_hash.keys().cloned().collect();
+    let chunks: Vec<Vec<String>> = all_hashes.chunks(BATCH).map(|c| c.to_vec()).collect();
+    let mut hash_results = stream::iter(chunks)
+        .map(|chunk| async move { modrinth::projects_by_hash(client, &chunk).await })
+        .buffer_unordered(4);
+    let mut found = HashMap::new();
+    while let Some(res) = hash_results.next().await {
+        found.extend(res?);
+    }
+    let ids: Vec<String> = found.values().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let infos: HashMap<String, modrinth::Project> = modrinth::projects(client, &ids).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
     let mut total = 0;
-    let mut tried = std::collections::HashSet::new();
-    for _ in 0..MAX_ROUNDS {
-        let mut by_hash = BTreeMap::new();
-        let batch: Vec<ModFile> = list(dirs, id).await?.into_iter().filter(|m| !idx.contains_key(base_name(&m.file)) && !tried.contains(&m.file)).take(BATCH).collect();
-        for m in batch {
-            tried.insert(m.file.clone());
-            if m.size > MAX_MOD_BYTES {
-                continue;
-            }
-            if let Ok(h) = crate::download::sha1_file(&mods_dir(dirs, id).join(&m.file)).await {
-                by_hash.insert(h, base_name(&m.file).to_string());
-            }
-        }
-        if by_hash.is_empty() {
-            break;
-        }
-        let hashes: Vec<String> = by_hash.keys().cloned().collect();
-        let found = modrinth::projects_by_hash(client, &hashes).await?;
-        let ids: Vec<String> = found.values().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        let infos: std::collections::HashMap<String, modrinth::Project> = modrinth::projects(client, &ids).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
-        for (hash, pid) in found {
-            let (Some(file), Some(p)) = (by_hash.get(&hash), infos.get(&pid)) else { continue };
-            idx.insert(file.clone(), Entry { project_id: pid, title: p.title.clone(), icon: p.icon_url.clone(), manual: false });
-            total += 1;
-        }
+    for (hash, pid) in found {
+        let (Some(file), Some(p)) = (by_hash.get(&hash), infos.get(&pid)) else { continue };
+        idx.insert(file.clone(), Entry { project_id: pid, title: p.title.clone(), icon: p.icon_url.clone(), manual: false });
+        total += 1;
+    }
+    if total > 0 {
         write_index(dirs, id, &idx).await?;
     }
     Ok(total)
@@ -185,39 +218,74 @@ pub async fn install(dirs: &Dirs, client: &reqwest::Client, inst: &Instance, pro
     let dir = mods_dir(dirs, &inst.id);
     tokio::fs::create_dir_all(&dir).await?;
     let mut idx = read_index(dirs, &inst.id).await;
-    let mut queue = vec![(project_id.to_string(), 0u8)];
-    let mut installed = Vec::new();
-    while let Some((pid, depth)) = queue.pop() {
-        if idx.values().any(|e| e.project_id == pid) {
-            continue;
-        }
-        if installed.len() >= MAX_INSTALLS {
-            bail!("too many dependencies");
-        }
-        let versions = modrinth::compatible_versions(client, &pid, &inst.mc_version, inst.loader).await?;
-        let Some(v) = modrinth::pick_version(&versions) else {
-            if depth == 0 {
-                bail!("no version for Minecraft {} with {:?}", inst.mc_version, inst.loader);
+    let mut known_pids: HashSet<String> = idx.values().map(|e| e.project_id.clone()).collect();
+    if known_pids.contains(project_id) {
+        return Ok(Installed::default());
+    }
+    // Resolve required versions level by level in parallel, bounded by MAX_INSTALLS, then download and fetch project names concurrently.
+    let mut frontier: Vec<(String, u8)> = vec![(project_id.to_string(), 0)];
+    let mut seen: HashSet<String> = HashSet::from([project_id.to_string()]);
+    let mut planned: Vec<(String, u8, modrinth::File)> = Vec::new();
+    while !frontier.is_empty() {
+        let batch = std::mem::take(&mut frontier);
+        let mut fetched = stream::iter(batch)
+            .map(|(pid, depth)| {
+                let mc = inst.mc_version.clone();
+                let loader = inst.loader;
+                async move {
+                    let r = modrinth::compatible_versions(client, &pid, &mc, loader).await;
+                    (pid, depth, r)
+                }
+            })
+            .buffered(8);
+        while let Some((pid, depth, versions)) = fetched.next().await {
+            let versions = versions?;
+            let Some(v) = modrinth::pick_version(&versions) else {
+                if depth == 0 {
+                    bail!("no version for Minecraft {} with {:?}", inst.mc_version, inst.loader);
+                }
+                continue;
+            };
+            let f = modrinth::primary_file(v).context("version has no file")?.clone();
+            if !mod_name_ok(&f.filename) || f.filename.ends_with(DISABLED) || !pack_host_allowed(&f.url) || f.size > MAX_MOD_BYTES {
+                bail!("unexpected mod file");
             }
-            continue;
-        };
-        let f = modrinth::primary_file(v).context("version has no file")?;
-        if !mod_name_ok(&f.filename) || f.filename.ends_with(DISABLED) || !pack_host_allowed(&f.url) || f.size > MAX_MOD_BYTES {
-            bail!("unexpected mod file");
-        }
-        let job = Job { url: f.url.clone(), dest: dir.join(&f.filename), sha1: f.hashes.sha1.clone(), size: Some(f.size) };
-        download_one(client, &job).await?;
-        let info = modrinth::project(client, &pid).await.ok();
-        let title = info.as_ref().map_or_else(|| f.filename.clone(), |p| p.title.clone());
-        idx.insert(f.filename.clone(), Entry { project_id: pid.clone(), title: title.clone(), icon: info.and_then(|p| p.icon_url), manual: depth == 0 });
-        installed.push(title);
-        if with_deps && depth < MAX_DEPTH {
-            for d in v.dependencies.iter().filter(|d| d.dependency_type == "required") {
-                if let Some(dp) = &d.project_id {
-                    queue.push((dp.clone(), depth + 1));
+            if planned.len() >= MAX_INSTALLS {
+                bail!("too many dependencies");
+            }
+            known_pids.insert(pid.clone());
+            planned.push((pid, depth, f));
+            if with_deps && depth < MAX_DEPTH {
+                for d in v.dependencies.iter().filter(|d| d.dependency_type == "required") {
+                    if let Some(dp) = &d.project_id {
+                        if !known_pids.contains(dp) && seen.insert(dp.clone()) {
+                            if frontier.len() > MAX_INSTALLS {
+                                bail!("too many dependencies");
+                            }
+                            frontier.push((dp.clone(), depth + 1));
+                        }
+                    }
                 }
             }
         }
+    }
+    if planned.is_empty() {
+        return Ok(Installed::default());
+    }
+    let jobs: Vec<Job> = planned
+        .iter()
+        .map(|(_, _, f)| Job { url: f.url.clone(), dest: dir.join(&f.filename), sha1: f.hashes.sha1.clone(), size: Some(f.size) })
+        .collect();
+    let pids: Vec<String> = planned.iter().map(|(pid, _, _)| pid.clone()).collect();
+    let (dl_res, infos_res) = tokio::join!(download_all(client, jobs, 8, |_| {}), modrinth::projects(client, &pids));
+    dl_res?;
+    let info_map: HashMap<String, modrinth::Project> = infos_res.unwrap_or_default().into_iter().map(|p| (p.id.clone(), p)).collect();
+    let mut installed = Vec::with_capacity(planned.len());
+    for (pid, depth, f) in planned {
+        let info = info_map.get(&pid);
+        let title = info.map_or_else(|| f.filename.clone(), |p| p.title.clone());
+        idx.insert(f.filename, Entry { project_id: pid, title: title.clone(), icon: info.and_then(|p| p.icon_url.clone()), manual: depth == 0 });
+        installed.push(title);
     }
     write_index(dirs, &inst.id, &idx).await?;
     Ok(Installed { installed, manual: Vec::new() })
@@ -231,40 +299,86 @@ pub async fn install_curseforge(dirs: &Dirs, client: &reqwest::Client, cf: &crat
     let dir = mods_dir(dirs, &inst.id);
     tokio::fs::create_dir_all(&dir).await?;
     let mut idx = read_index(dirs, &inst.id).await;
-    let mut queue = vec![(mod_id, 0u8)];
-    let mut out = Installed::default();
-    while let Some((id, depth)) = queue.pop() {
-        let key = format!("cf:{id}");
-        if idx.values().any(|e| e.project_id == key) {
-            continue;
-        }
-        if out.installed.len() + out.manual.len() >= MAX_INSTALLS {
-            bail!("too many dependencies");
-        }
-        let files = cf.compatible_files(client, id, &inst.mc_version, inst.loader).await?;
-        let Some(f) = crate::curseforge::pick_file(&files) else {
-            if depth == 0 {
-                bail!("no version for Minecraft {} with {:?}", inst.mc_version, inst.loader);
+    let mut known_pids: HashSet<String> = idx.values().map(|e| e.project_id.clone()).collect();
+    if known_pids.contains(&format!("cf:{mod_id}")) {
+        return Ok(Installed::default());
+    }
+    let mut frontier: Vec<(u32, u8)> = vec![(mod_id, 0)];
+    let mut seen: HashSet<u32> = HashSet::from([mod_id]);
+    let mut planned: Vec<(u32, u8, crate::curseforge::FileInfo)> = Vec::new();
+    while !frontier.is_empty() {
+        let batch = std::mem::take(&mut frontier);
+        let mut fetched = stream::iter(batch)
+            .map(|(id, depth)| {
+                let mc = inst.mc_version.clone();
+                let loader = inst.loader;
+                async move {
+                    let r = cf.compatible_files(client, id, &mc, loader).await;
+                    (id, depth, r)
+                }
+            })
+            .buffered(8);
+        while let Some((id, depth, files)) = fetched.next().await {
+            let files = files?;
+            let Some(f) = crate::curseforge::pick_file(&files).cloned() else {
+                if depth == 0 {
+                    bail!("no version for Minecraft {} with {:?}", inst.mc_version, inst.loader);
+                }
+                continue;
+            };
+            if planned.len() >= MAX_INSTALLS {
+                bail!("too many dependencies");
             }
-            continue;
-        };
-        let info = cf.mods(client, &[id]).await.ok().and_then(|v| v.into_iter().next());
-        let title = info.as_ref().map_or_else(|| f.file_name.clone(), |m| m.name.clone());
-        let url = f.download_url.clone().filter(|u| pack_host_allowed(u));
-        let Some(url) = url else {
-            out.manual.push(title);
-            continue;
-        };
-        if !mod_name_ok(&f.file_name) || f.file_name.ends_with(DISABLED) || f.file_length > MAX_MOD_BYTES {
-            bail!("unexpected mod file");
+            known_pids.insert(format!("cf:{id}"));
+            // Do not expand or install dependencies for manual-only mods that cannot be downloaded.
+            if f.download_url.as_deref().is_some_and(pack_host_allowed) && with_deps && depth < MAX_DEPTH {
+                for d in f.required_deps() {
+                    if !known_pids.contains(&format!("cf:{d}")) && seen.insert(d) {
+                        if frontier.len() > MAX_INSTALLS {
+                            bail!("too many dependencies");
+                        }
+                        frontier.push((d, depth + 1));
+                    }
+                }
+            }
+            planned.push((id, depth, f));
         }
-        let job = Job { url, dest: dir.join(&f.file_name), sha1: f.sha1(), size: Some(f.file_length) };
-        download_one(client, &job).await?;
-        idx.insert(f.file_name.clone(), Entry { project_id: key, title: title.clone(), icon: info.and_then(|m| m.logo).map(|l| l.thumbnail_url), manual: depth == 0 });
+    }
+    if planned.is_empty() {
+        return Ok(Installed::default());
+    }
+    let mut out = Installed::default();
+    let all_ids: Vec<u32> = planned.iter().map(|(id, _, _)| *id).collect();
+    let mut jobs = Vec::new();
+    let mut downloadable = Vec::new();
+    let mut manual_items = Vec::new();
+    for (id, depth, f) in planned {
+        match f.download_url.clone().filter(|u| pack_host_allowed(u)) {
+            Some(url) => {
+                if !mod_name_ok(&f.file_name) || f.file_name.ends_with(DISABLED) || f.file_length > MAX_MOD_BYTES {
+                    bail!("unexpected mod file");
+                }
+                jobs.push(Job { url, dest: dir.join(&f.file_name), sha1: f.sha1(), size: Some(f.file_length) });
+                downloadable.push((id, depth, f));
+            }
+            None => manual_items.push((id, f.file_name)),
+        }
+    }
+    let (dl_res, infos_res) = tokio::join!(download_all(client, jobs, 8, |_| {}), cf.mods(client, &all_ids));
+    dl_res?;
+    let info_map: HashMap<u32, crate::curseforge::Mod> = infos_res.unwrap_or_default().into_iter().map(|m| (m.id, m)).collect();
+    for (id, fname) in manual_items {
+        let title = info_map.get(&id).map_or(fname, |m| m.name.clone());
+        out.manual.push(title);
+    }
+    for (id, depth, f) in downloadable {
+        let info = info_map.get(&id);
+        let title = info.map_or_else(|| f.file_name.clone(), |m| m.name.clone());
+        idx.insert(
+            f.file_name,
+            Entry { project_id: format!("cf:{id}"), title: title.clone(), icon: info.and_then(|m| m.logo.as_ref()).map(|l| l.thumbnail_url.clone()), manual: depth == 0 },
+        );
         out.installed.push(title);
-        if with_deps && depth < MAX_DEPTH {
-            queue.extend(f.required_deps().map(|d| (d, depth + 1)));
-        }
     }
     write_index(dirs, &inst.id, &idx).await?;
     Ok(out)
@@ -287,26 +401,41 @@ fn update_target<'a>(current_sha1: &str, latest: &'a modrinth::Version) -> Optio
     (ok && f.hashes.sha1.as_deref().is_some_and(|h| !h.eq_ignore_ascii_case(current_sha1))).then_some(f)
 }
 
-async fn find_updates(dirs: &Dirs, client: &reqwest::Client, inst: &Instance) -> Result<Vec<(ModFile, modrinth::Version)>> {
+async fn find_updates(dirs: &Dirs, client: &reqwest::Client, inst: &Instance) -> Result<Vec<(String, ModFile, modrinth::Version)>> {
     if inst.loader == Loader::Vanilla {
         return Ok(Vec::new());
     }
+    let dir = mods_dir(dirs, &inst.id);
+    let candidates: Vec<ModFile> = list(dirs, &inst.id)
+        .await?
+        .into_iter()
+        .filter(|m| m.size <= MAX_MOD_BYTES && m.project_id.as_deref().is_none_or(|p| !p.starts_with("cf:")))
+        .collect();
+    let paths: Vec<PathBuf> = candidates.iter().map(|m| dir.join(&m.file)).collect();
+    let hashed = sha1_files(paths).await;
     let mut by_hash = BTreeMap::new();
-    for m in list(dirs, &inst.id).await?.into_iter().filter(|m| m.size <= MAX_MOD_BYTES && m.project_id.as_deref().is_none_or(|p| !p.starts_with("cf:"))) {
-        if let Ok(h) = crate::download::sha1_file(&mods_dir(dirs, &inst.id).join(&m.file)).await {
+    for (m, (_, res)) in candidates.into_iter().zip(hashed) {
+        if let Ok(h) = res {
             by_hash.insert(h, m);
         }
     }
     let hashes: Vec<String> = by_hash.keys().cloned().collect();
     let latest = modrinth::latest_by_hash(client, &hashes, &inst.mc_version, inst.loader).await?;
-    let mut out: Vec<_> = latest.into_iter().filter_map(|(h, v)| by_hash.remove(&h).filter(|_| update_target(&h, &v).is_some()).map(|m| (m, v))).collect();
-    out.sort_by_key(|(m, _)| base_name(&m.file).to_lowercase());
+    let mut out: Vec<_> = latest
+        .into_iter()
+        .filter_map(|(h, v)| {
+            let m = by_hash.remove(&h)?;
+            update_target(&h, &v)?;
+            Some((h, m, v))
+        })
+        .collect();
+    out.sort_by_key(|(_, m, _)| base_name(&m.file).to_lowercase());
     Ok(out)
 }
 
 /// Mods of the instance that have a newer stable version on Modrinth for its Minecraft version and loader.
 pub async fn check_updates(dirs: &Dirs, client: &reqwest::Client, inst: &Instance) -> Result<Vec<ModUpdate>> {
-    Ok(find_updates(dirs, client, inst).await?.into_iter().map(|(m, v)| ModUpdate { file: m.file, title: m.title, version: v.version_number }).collect())
+    Ok(find_updates(dirs, client, inst).await?.into_iter().map(|(_, m, v)| ModUpdate { file: m.file, title: m.title, version: v.version_number }).collect())
 }
 
 /// Replaces the given mod files by their newer versions. A disabled mod stays disabled.
@@ -314,29 +443,90 @@ pub async fn check_updates(dirs: &Dirs, client: &reqwest::Client, inst: &Instanc
 pub async fn update(dirs: &Dirs, client: &reqwest::Client, inst: &Instance, files: &[String]) -> Result<Vec<String>> {
     let dir = mods_dir(dirs, &inst.id);
     let mut idx = read_index(dirs, &inst.id).await;
-    let mut done = Vec::new();
-    for (m, v) in find_updates(dirs, client, inst).await?.into_iter().filter(|(m, _)| files.contains(&m.file)) {
-        let current = crate::download::sha1_file(&dir.join(&m.file)).await?;
-        let f = update_target(&current, &v).context("update no longer applies")?;
-        download_one(client, &Job { url: f.url.clone(), dest: dir.join(&f.filename), sha1: f.hashes.sha1.clone(), size: Some(f.size) }).await?;
-        let old = base_name(&m.file).to_string();
-        if m.file != f.filename {
-            tokio::fs::remove_file(dir.join(&m.file)).await?;
+    let wanted: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let updates: Vec<(ModFile, modrinth::Version, modrinth::File)> = find_updates(dirs, client, inst)
+        .await?
+        .into_iter()
+        .filter(|(_, m, _)| wanted.contains(m.file.as_str()))
+        .filter_map(|(h, m, v)| {
+            let f = update_target(&h, &v)?.clone();
+            Some((m, v, f))
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Download into unique staging paths so overlapping or chained target names never collide.
+    struct StageGuard(Vec<PathBuf>);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
         }
-        if !m.enabled {
-            tokio::fs::rename(dir.join(&f.filename), dir.join(format!("{}{DISABLED}", f.filename))).await?;
+    }
+    let stage_id = uuid::Uuid::new_v4();
+    let mut stage_paths = Vec::with_capacity(updates.len());
+    let mut jobs = Vec::with_capacity(updates.len());
+    for (i, (_, _, f)) in updates.iter().enumerate() {
+        let sp = dir.join(format!(".update-{stage_id}-{i}.part"));
+        stage_paths.push(sp.clone());
+        jobs.push(Job { url: f.url.clone(), dest: sp, sha1: f.hashes.sha1.clone(), size: Some(f.size) });
+    }
+    let stage_guard = StageGuard(stage_paths.clone());
+    download_all(client, jobs, 8, |_| {}).await?;
+
+    let mut done = Vec::with_capacity(updates.len());
+    let mut group_renames: Vec<(String, String)> = Vec::new();
+    let mut written_finals: HashSet<String> = HashSet::new();
+    let mut swap_err: Option<anyhow::Error> = None;
+    for ((m, v, f), stage) in updates.into_iter().zip(stage_paths) {
+        let old = base_name(&m.file).to_string();
+        let final_name = if m.enabled { f.filename.clone() } else { format!("{}{DISABLED}", f.filename) };
+        let step: Result<()> = async {
+            if m.file != final_name && !written_finals.contains(&m.file) {
+                if let Err(e) = tokio::fs::remove_file(dir.join(&m.file)).await {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e.into());
+                    }
+                }
+            }
+            if written_finals.contains(&final_name) {
+                let _ = tokio::fs::remove_file(&stage).await;
+            } else {
+                tokio::fs::rename(&stage, dir.join(&final_name)).await?;
+                written_finals.insert(final_name);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = step {
+            swap_err = Some(e);
+            break;
         }
         let kept = idx.remove(&old);
-        idx.insert(f.filename.clone(), Entry {
-            project_id: kept.as_ref().map_or_else(|| v.project_id.clone(), |e| e.project_id.clone()),
-            title: kept.as_ref().map(|e| e.title.clone()).or(m.title.clone()).unwrap_or_else(|| f.filename.clone()),
-            icon: kept.as_ref().and_then(|e| e.icon.clone()),
-            manual: kept.is_some_and(|e| e.manual),
-        });
-        crate::groups::rename(dirs, &inst.id, &m.file, &f.filename).await?;
+        idx.insert(
+            f.filename.clone(),
+            Entry {
+                project_id: kept.as_ref().map_or_else(|| v.project_id.clone(), |e| e.project_id.clone()),
+                title: kept.as_ref().map(|e| e.title.clone()).or(m.title.clone()).unwrap_or_else(|| f.filename.clone()),
+                icon: kept.as_ref().and_then(|e| e.icon.clone()),
+                manual: kept.is_some_and(|e| e.manual),
+            },
+        );
+        group_renames.push((m.file, f.filename));
         done.push(m.title.unwrap_or(old));
     }
-    write_index(dirs, &inst.id, &idx).await?;
+    drop(stage_guard);
+    if !done.is_empty() {
+        write_index(dirs, &inst.id, &idx).await?;
+        for (from, to) in group_renames {
+            crate::groups::rename(dirs, &inst.id, &from, &to).await?;
+        }
+    }
+    if let Some(e) = swap_err {
+        return Err(e);
+    }
     Ok(done)
 }
 
@@ -352,22 +542,41 @@ pub struct Dep {
 
 pub async fn dependencies(dirs: &Dirs, client: &reqwest::Client, inst: &Instance, project_id: &str) -> Result<Vec<Dep>> {
     let idx = read_index(dirs, &inst.id).await;
-    let mut seen = std::collections::HashSet::from([project_id.to_string()]);
-    let mut queue = vec![(project_id.to_string(), 0u8)];
+    let installed_pids: HashSet<String> = idx.values().map(|e| e.project_id.clone()).collect();
+    let mut seen = HashSet::from([project_id.to_string()]);
+    let mut frontier = vec![(project_id.to_string(), 0u8)];
     let mut found: Vec<String> = Vec::new();
-    while let Some((pid, depth)) = queue.pop() {
-        if found.len() >= MAX_INSTALLS {
-            break;
-        }
-        let versions = modrinth::compatible_versions(client, &pid, &inst.mc_version, inst.loader).await.unwrap_or_default();
-        let Some(v) = modrinth::pick_version(&versions) else { continue };
-        if depth > 0 {
-            found.push(pid.clone());
-        }
-        if depth < MAX_DEPTH {
-            for d in v.dependencies.iter().filter(|d| d.dependency_type == "required") {
-                if let Some(dp) = d.project_id.clone().filter(|dp| seen.insert(dp.clone())) {
-                    queue.push((dp, depth + 1));
+    while !frontier.is_empty() && found.len() < MAX_INSTALLS {
+        let batch = std::mem::take(&mut frontier);
+        let mut fetched = stream::iter(batch)
+            .map(|(pid, depth)| {
+                let mc = inst.mc_version.clone();
+                let loader = inst.loader;
+                async move {
+                    let v = modrinth::compatible_versions(client, &pid, &mc, loader).await.unwrap_or_default();
+                    (pid, depth, v)
+                }
+            })
+            .buffered(8);
+        while let Some((pid, depth, versions)) = fetched.next().await {
+            if found.len() >= MAX_INSTALLS {
+                break;
+            }
+            let Some(v) = modrinth::pick_version(&versions) else { continue };
+            if depth > 0 {
+                found.push(pid);
+                if found.len() >= MAX_INSTALLS {
+                    break;
+                }
+            }
+            if depth < MAX_DEPTH {
+                for d in v.dependencies.iter().filter(|d| d.dependency_type == "required") {
+                    if frontier.len() >= MAX_INSTALLS {
+                        break;
+                    }
+                    if let Some(dp) = d.project_id.clone().filter(|dp| seen.insert(dp.clone())) {
+                        frontier.push((dp, depth + 1));
+                    }
                 }
             }
         }
@@ -375,48 +584,68 @@ pub async fn dependencies(dirs: &Dirs, client: &reqwest::Client, inst: &Instance
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let infos = modrinth::projects(client, &found).await?;
+    let infos: HashMap<String, modrinth::Project> = modrinth::projects(client, &found).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
     Ok(found
         .iter()
-        .filter_map(|id| infos.iter().find(|p| &p.id == id))
-        .map(|p| Dep { id: p.id.clone(), title: p.title.clone(), icon: p.icon_url.clone(), installed: idx.values().any(|e| e.project_id == p.id) })
+        .filter_map(|id| infos.get(id))
+        .map(|p| Dep { id: p.id.clone(), title: p.title.clone(), icon: p.icon_url.clone(), installed: installed_pids.contains(&p.id) })
         .collect())
 }
 
 pub async fn dependencies_curseforge(dirs: &Dirs, client: &reqwest::Client, cf: &crate::curseforge::CurseForge, inst: &Instance, mod_id: u32) -> Result<Vec<Dep>> {
     let idx = read_index(dirs, &inst.id).await;
-    let mut seen = std::collections::HashSet::from([mod_id]);
-    let mut queue = vec![(mod_id, 0u8)];
+    let installed_pids: HashSet<String> = idx.values().map(|e| e.project_id.clone()).collect();
+    let mut seen = HashSet::from([mod_id]);
+    let mut frontier = vec![(mod_id, 0u8)];
     let mut found: Vec<u32> = Vec::new();
-    while let Some((id, depth)) = queue.pop() {
-        if found.len() >= MAX_INSTALLS {
-            break;
-        }
-        let files = cf.compatible_files(client, id, &inst.mc_version, inst.loader).await.unwrap_or_default();
-        let Some(f) = crate::curseforge::pick_file(&files) else { continue };
-        if depth > 0 {
-            found.push(id);
-        }
-        if depth < MAX_DEPTH {
-            for d in f.required_deps().filter(|d| seen.insert(*d)) {
-                queue.push((d, depth + 1));
+    while !frontier.is_empty() && found.len() < MAX_INSTALLS {
+        let batch = std::mem::take(&mut frontier);
+        let mut fetched = stream::iter(batch)
+            .map(|(id, depth)| {
+                let mc = inst.mc_version.clone();
+                let loader = inst.loader;
+                async move {
+                    let f = cf.compatible_files(client, id, &mc, loader).await.unwrap_or_default();
+                    (id, depth, f)
+                }
+            })
+            .buffered(8);
+        while let Some((id, depth, files)) = fetched.next().await {
+            if found.len() >= MAX_INSTALLS {
+                break;
+            }
+            let Some(f) = crate::curseforge::pick_file(&files) else { continue };
+            if depth > 0 {
+                found.push(id);
+                if found.len() >= MAX_INSTALLS {
+                    break;
+                }
+            }
+            if depth < MAX_DEPTH {
+                for d in f.required_deps().filter(|d| seen.insert(*d)) {
+                    if frontier.len() >= MAX_INSTALLS {
+                        break;
+                    }
+                    frontier.push((d, depth + 1));
+                }
             }
         }
     }
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let infos = cf.mods(client, &found).await?;
+    let infos: HashMap<u32, crate::curseforge::Mod> = cf.mods(client, &found).await?.into_iter().map(|m| (m.id, m)).collect();
     Ok(found
         .iter()
-        .filter_map(|id| infos.iter().find(|m| m.id == *id))
-        .map(|m| Dep { id: m.id.to_string(), title: m.name.clone(), icon: m.logo.as_ref().map(|l| l.thumbnail_url.clone()), installed: idx.values().any(|e| e.project_id == format!("cf:{}", m.id)) })
+        .filter_map(|id| infos.get(id))
+        .map(|m| Dep { id: m.id.to_string(), title: m.name.clone(), icon: m.logo.as_ref().map(|l| l.thumbnail_url.clone()), installed: installed_pids.contains(&format!("cf:{}", m.id)) })
         .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::download_one;
 
     #[tokio::test]
     #[ignore = "downloads Fabric API and QFAPI from Modrinth"]

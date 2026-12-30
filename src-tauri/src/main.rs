@@ -14,6 +14,10 @@ use tauri::http::{Response, StatusCode};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
+type DetailsCache = std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, core::details::ProjectDetails)>>;
+type PackContentsCache = std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Vec<core::packs::PackEntry>)>>;
+type VersionImagesCache = Mutex<Option<(std::time::Instant, Vec<(String, String)>)>>;
+
 struct App {
     dirs: Dirs,
     http: reqwest::Client,
@@ -26,6 +30,12 @@ struct App {
     runs: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>>,
     /// Set while a modpack is being installed; triggered to abort it cleanly.
     pack_cancel: std::sync::Mutex<Option<core::packs::Cancel>>,
+    /// Signals once background adoption of previously running games has registered into `runs`.
+    adopted_ready: tokio::sync::watch::Receiver<bool>,
+    /// Short-lived in-memory caches for network-backed metadata views.
+    details_cache: DetailsCache,
+    pack_contents_cache: PackContentsCache,
+    version_images_cache: VersionImagesCache,
 }
 
 /// Linux desktop identity. The taskbar finds the icon through the window's class, so the app gives
@@ -129,15 +139,26 @@ fn pump_log<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(r).lines();
         let mut batch: Vec<String> = Vec::new();
+        let mut last_server: Option<String> = None;
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 line = lines.next_line() => match line {
-                    Ok(Some(line)) => {
-                        let line: String = format!("{prefix}{line}").chars().take(LOG_LINE_LEN).collect();
+                    Ok(Some(raw)) => {
+                        let line: String = if prefix.is_empty() && raw.len() <= LOG_LINE_LEN {
+                            raw
+                        } else if prefix.is_empty() {
+                            raw.chars().take(LOG_LINE_LEN).collect()
+                        } else {
+                            format!("{prefix}{raw}").chars().take(LOG_LINE_LEN).collect()
+                        };
                         if let Some(addr) = core::recent::server_from_log(&line) {
-                            core::recent::remember_server(&dirs, &id, &addr);
+                            if last_server.as_deref() != Some(addr.as_str()) {
+                                last_server = Some(addr.clone());
+                                let (d, id2) = (dirs.clone(), id.clone());
+                                let _ = tokio::task::spawn_blocking(move || core::recent::remember_server(&d, &id2, &addr)).await;
+                            }
                         }
                         let mut l = log.lock().unwrap();
                         if l.len() >= LOG_LINES {
@@ -241,19 +262,26 @@ fn protocol_route<'a>(host: Option<&'a str>, path: &'a str) -> Option<(&'a str, 
 
 fn main() {
     #[cfg(target_os = "linux")]
-    {
-        desktop::name_the_window();
-        desktop::integrate_appimage();
-    }
+    desktop::name_the_window();
     // WebKitGTK's DMABUF renderer flashes white on many GPUs whenever the page repaints a lot.
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
     core::update::remember_exe();
-    core::update::cleanup_leftovers();
+    std::thread::spawn(|| {
+        #[cfg(target_os = "linux")]
+        desktop::integrate_appimage();
+        core::update::cleanup_leftovers();
+    });
     let dirs = Dirs::new(Dirs::default_root());
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(8).enable_all().build().expect("runtime");
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus.clamp(2, 4))
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()
+        .expect("runtime");
     let settings = rt.block_on(async {
         let _ = dirs.ensure().await;
         Settings::load(&dirs).await
@@ -261,22 +289,45 @@ fn main() {
     let discord = rt.block_on(async { discord::Discord::new(&settings) });
     tauri::async_runtime::set(rt.handle().clone());
     let protocol_dirs = dirs.clone();
-    let adopted = rt.block_on(core::running::scan(&dirs));
+    // Start scanning for previously running games right away in parallel with window creation.
+    let adopt_dirs = dirs.clone();
+    let adopt_scan = rt.spawn(async move { core::running::scan(&adopt_dirs).await });
     let adopt_runtime = rt.handle().clone();
+    let (adopted_tx, adopted_rx) = tokio::sync::watch::channel(false);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             use tauri::Manager;
-            for found in adopted {
-                adopt_run(app.handle().clone(), adopt_runtime.clone(), found);
-            }
+            let handle = app.handle().clone();
+            let rt_handle = adopt_runtime.clone();
+            adopt_runtime.spawn(async move {
+                if let Ok(adopted) = adopt_scan.await {
+                    for found in adopted {
+                        adopt_run(handle.clone(), rt_handle.clone(), found);
+                    }
+                }
+                let _ = adopted_tx.send(true);
+            });
             if let Some(window) = app.get_webview_window("main") {
                 if let Err(e) = window.set_icon(tauri::image::Image::new(include_bytes!("../icons/window.rgba"), 256, 256)) { eprintln!("window icon: {e}"); }
             }
             Ok(())
         })
-        .manage(App { dirs, discord, sessions: Default::default(), http: core::http_client(), settings: Mutex::new(settings), logs: Default::default(), runs: Default::default(), pack_cancel: Default::default() })
+        .manage(App {
+            dirs,
+            discord,
+            sessions: Default::default(),
+            http: core::http_client(),
+            settings: Mutex::new(settings),
+            logs: Default::default(),
+            runs: Default::default(),
+            pack_cancel: Default::default(),
+            adopted_ready: adopted_rx,
+            details_cache: Default::default(),
+            pack_contents_cache: Default::default(),
+            version_images_cache: Mutex::new(None),
+        })
         .register_asynchronous_uri_scheme_protocol("geffeniuse", move |_ctx, req, responder| {
             // geffeniuse://{shot,icon}/<instance>/<file> (Linux) or http://geffeniuse.localhost/{shot,icon}/... (Windows):
             // validated lookups only, never raw paths.
@@ -447,7 +498,24 @@ async fn project_details(app: State<'_, App>, source: String, id: String) -> R<c
         }
         s.curseforge_key.clone()
     };
-    core::details::fetch(&app.http, &key, &source, &id).await.map_err(err)
+    let cache_key = (source.clone(), id.clone());
+    {
+        let cache = app.details_cache.lock().unwrap();
+        if let Some((at, details)) = cache.get(&cache_key) {
+            if at.elapsed() < std::time::Duration::from_secs(5 * 60) {
+                return Ok(details.clone());
+            }
+        }
+    }
+    let details = core::details::fetch(&app.http, &key, &source, &id).await.map_err(err)?;
+    {
+        let mut cache = app.details_cache.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, (std::time::Instant::now(), details.clone()));
+    }
+    Ok(details)
 }
 
 #[tauri::command]

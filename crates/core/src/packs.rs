@@ -3,11 +3,12 @@ use crate::download::{download_all, pack_host_allowed, safe_join, Job, Progress}
 use crate::instance::{self, Instance, Loader};
 use crate::paths::Dirs;
 use anyhow::{bail, Context, Result};
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Cooperative cancellation token shared across async steps and blocking extraction.
@@ -60,14 +61,96 @@ fn unpack_limit(archive_bytes: u64) -> u64 {
 }
 
 fn read_entry(path: &Path, name: &str) -> Result<Vec<u8>> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    let mut z = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?))?;
     let mut e = z.by_name(name).with_context(|| format!("{name} missing in archive"))?;
     if e.size() > MAX_INDEX {
         bail!("{name} too large");
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(e.size().min(MAX_INDEX) as usize);
     (&mut e).take(MAX_INDEX).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+struct ExtractPlan {
+    /// Winning entries deduplicated by destination path (later prefixes override earlier ones).
+    winners: Vec<(usize, PathBuf, u64)>,
+    total_files: usize,
+    total_bytes: u64,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn dest_key(out: &Path) -> String {
+    out.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn dest_key(out: &Path) -> PathBuf {
+    out.to_path_buf()
+}
+
+fn plan_extraction<R: Read + std::io::Seek>(
+    z: &zip::ZipArchive<R>,
+    prefixes: &[&str],
+    dest: &Path,
+    cancel: &Cancel,
+) -> Result<ExtractPlan> {
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    // Map normalised destination key -> (out_path, prefix_idx, entry_idx, size) so later prefixes
+    // deterministically win and case-colliding entries on Windows/macOS never race.
+    let mut by_dest: HashMap<_, (PathBuf, usize, usize, u64)> = HashMap::new();
+    for i in 0..z.len() {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        let e = z.by_index_data(i)?;
+        if e.is_dir() || e.is_symlink() {
+            continue;
+        }
+        let raw_name = e.name()?;
+        let normalized;
+        let name: &str = if raw_name.contains('\\') {
+            normalized = raw_name.replace('\\', "/");
+            &normalized
+        } else {
+            &raw_name
+        };
+        for (p_idx, prefix) in prefixes.iter().enumerate() {
+            let Some(rel) = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) else { continue };
+            if rel.is_empty() {
+                continue;
+            }
+            // Validate every matching entry even if a later prefix shadows it.
+            let out = safe_join(dest, rel)?;
+            let sz = e.size();
+            total_files += 1;
+            total_bytes = total_bytes.saturating_add(sz);
+            let key = dest_key(&out);
+            match by_dest.get_mut(&key) {
+                Some(slot) if slot.1 <= p_idx => *slot = (out, p_idx, i, sz),
+                Some(_) => {}
+                None => {
+                    by_dest.insert(key, (out, p_idx, i, sz));
+                }
+            }
+        }
+    }
+    let mut winners: Vec<(usize, PathBuf, u64)> = by_dest.into_values().map(|(out, _, idx, sz)| (idx, out, sz)).collect();
+    // Destinations are now strictly disjoint; keep sequential archive order for disk read-ahead locality.
+    winners.sort_unstable_by_key(|(idx, _, _)| *idx);
+    Ok(ExtractPlan { winners, total_files, total_bytes })
+}
+
+fn ensure_parent_dirs(winners: &[(usize, PathBuf, u64)]) -> Result<()> {
+    let mut created: HashSet<&Path> = HashSet::new();
+    for (_, out, _) in winners {
+        if let Some(p) = out.parent() {
+            if created.insert(p) {
+                std::fs::create_dir_all(p)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extract `<prefix>/...` entries in order into `dest`, with zip-slip, symlink, count and actual-size limits.
@@ -80,13 +163,133 @@ fn extract_prefixes(
 ) -> Result<u64> {
     let file = std::fs::File::open(path)?;
     let limit = unpack_limit(file.metadata()?.len());
-    let mut z = zip::ZipArchive::new(file)?;
+    let mut z = zip::ZipArchive::new(BufReader::with_capacity(256 * 1024, file))?;
     if z.len() > MAX_ENTRIES {
         bail!("archive has too many entries");
     }
-    extract_from_archive(&mut z, prefixes, dest, limit, cancel, on_progress)
+    let plan = plan_extraction(&z, prefixes, dest, cancel)?;
+    if plan.winners.len() < 8 {
+        return extract_plan_serial(&mut z, &plan, limit, cancel, on_progress);
+    }
+    const MIB: u64 = 1024 * 1024;
+    let by_mb = plan.total_bytes >= MIB;
+    let total_units = if by_mb { plan.total_bytes.div_ceil(MIB).min(usize::MAX as u64) as usize } else { plan.total_files };
+    let stage = if by_mb { "unpack-mb" } else { "unpack" };
+    if total_units > 0 {
+        on_progress(stage, Progress { done: 0, total: total_units });
+    }
+    ensure_parent_dirs(&plan.winners)?;
+
+    let meta = z.metadata();
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 8)
+        .min(plan.winners.len());
+    let chunk_size = plan.winners.len().div_ceil(workers);
+    let written = AtomicU64::new(0);
+    let done_files = AtomicUsize::new(0);
+    let last_mb = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let res: Result<()> = std::thread::scope(|s| {
+        let handles: Vec<_> = plan
+            .winners
+            .chunks(chunk_size)
+            .map(|slice| {
+                let meta = meta.clone();
+                let written = &written;
+                let done_files = &done_files;
+                let last_mb = &last_mb;
+                let failed = &failed;
+                s.spawn(move || -> Result<()> {
+                    let run = (|| -> Result<()> {
+                        let mut reader = BufReader::with_capacity(128 * 1024, std::fs::File::open(path)?);
+                        let mut buf = vec![0u8; 64 * 1024];
+                        for (entry_idx, out, declared_size) in slice {
+                            if cancel.is_cancelled() {
+                                bail!("cancelled");
+                            }
+                            if failed.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let cur = written.load(Ordering::Relaxed);
+                            if *declared_size > limit.saturating_sub(cur) {
+                                bail!("archive too large when unpacked");
+                            }
+                            let mut e = meta
+                                .entry(*entry_idx)?
+                                .with_reader(&mut reader, zip::read::ZipReadOptions::default())?;
+                            let mut f = std::fs::File::create(out)?;
+                            let write_res: Result<()> = (|| {
+                                loop {
+                                    if cancel.is_cancelled() {
+                                        bail!("cancelled");
+                                    }
+                                    if failed.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    let n = e.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let new_total = written.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                                    if new_total > limit {
+                                        bail!("archive too large when unpacked");
+                                    }
+                                    f.write_all(&buf[..n])?;
+                                    if by_mb {
+                                        let mb = (new_total / MIB).min(total_units as u64) as usize;
+                                        let prev = last_mb.load(Ordering::Relaxed);
+                                        if mb > prev && last_mb.compare_exchange(prev, mb, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                                            on_progress(stage, Progress { done: mb, total: total_units });
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            if write_res.is_err() || failed.load(Ordering::Acquire) {
+                                drop(f);
+                                let _ = std::fs::remove_file(out);
+                                write_res?;
+                                return Ok(());
+                            }
+                            let done = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                            if !by_mb && total_units > 0 {
+                                on_progress(stage, Progress { done: done.min(total_units), total: total_units });
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if run.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    run
+                })
+            })
+            .collect();
+        let mut first_err: Option<anyhow::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Ok(Err(_)) => {}
+                Err(_) if first_err.is_none() => first_err = Some(anyhow::anyhow!("unpack thread panicked")),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    });
+    res?;
+    if total_units > 0 {
+        on_progress(stage, Progress { done: total_units, total: total_units });
+    }
+    Ok(written.load(Ordering::Relaxed))
 }
 
+#[cfg(test)]
 fn extract_from_archive<R: Read + std::io::Seek>(
     z: &mut zip::ZipArchive<R>,
     prefixes: &[&str],
@@ -95,91 +298,71 @@ fn extract_from_archive<R: Read + std::io::Seek>(
     cancel: &Cancel,
     on_progress: &(impl Fn(&str, Progress) + Sync),
 ) -> Result<u64> {
-    let mut total_files = 0usize;
-    let mut total_bytes = 0u64;
-    for prefix in prefixes {
-        for i in 0..z.len() {
-            if cancel.is_cancelled() {
-                bail!("cancelled");
-            }
-            let e = z.by_index(i)?;
-            if e.is_dir() || e.is_symlink() {
-                continue;
-            }
-            let name = e.name()?.replace('\\', "/");
-            if name.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty()) {
-                total_files += 1;
-                total_bytes = total_bytes.saturating_add(e.size());
-            }
-        }
-    }
+    let plan = plan_extraction(z, prefixes, dest, cancel)?;
+    extract_plan_serial(z, &plan, limit, cancel, on_progress)
+}
+
+fn extract_plan_serial<R: Read + std::io::Seek>(
+    z: &mut zip::ZipArchive<R>,
+    plan: &ExtractPlan,
+    limit: u64,
+    cancel: &Cancel,
+    on_progress: &(impl Fn(&str, Progress) + Sync),
+) -> Result<u64> {
     const MIB: u64 = 1024 * 1024;
-    let by_mb = total_bytes >= MIB;
-    let total_units = if by_mb { total_bytes.div_ceil(MIB).min(usize::MAX as u64) as usize } else { total_files };
+    let by_mb = plan.total_bytes >= MIB;
+    let total_units = if by_mb { plan.total_bytes.div_ceil(MIB).min(usize::MAX as u64) as usize } else { plan.total_files };
     let stage = if by_mb { "unpack-mb" } else { "unpack" };
     if total_units > 0 {
         on_progress(stage, Progress { done: 0, total: total_units });
     }
+    ensure_parent_dirs(&plan.winners)?;
 
     let mut written = 0u64;
     let mut done_files = 0usize;
     let mut last_mb = 0usize;
     let mut buf = [0u8; 64 * 1024];
-    for prefix in prefixes {
-        for i in 0..z.len() {
+    for (entry_idx, out, declared_size) in &plan.winners {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        let remaining = limit.saturating_sub(written);
+        if *declared_size > remaining {
+            bail!("archive too large when unpacked");
+        }
+        let mut e = z.by_index(*entry_idx)?;
+        let mut f = std::fs::File::create(out)?;
+        let mut limited = (&mut e).take(remaining.saturating_add(1));
+        let mut entry_written = 0u64;
+        loop {
             if cancel.is_cancelled() {
+                drop(f);
+                let _ = std::fs::remove_file(out);
                 bail!("cancelled");
             }
-            let mut e = z.by_index(i)?;
-            if e.is_dir() || e.is_symlink() {
-                continue;
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
-            let name = e.name()?.replace('\\', "/");
-            let Some(rel) = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) else { continue };
-            if rel.is_empty() {
-                continue;
-            }
-            let out = safe_join(dest, rel)?;
-            let remaining = limit.saturating_sub(written);
-            if e.size() > remaining {
+            entry_written += n as u64;
+            if entry_written > remaining {
+                drop(f);
+                let _ = std::fs::remove_file(out);
                 bail!("archive too large when unpacked");
             }
-            if let Some(p) = out.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            let mut f = std::fs::File::create(&out)?;
-            let mut limited = (&mut e).take(remaining.saturating_add(1));
-            let mut entry_written = 0u64;
-            loop {
-                if cancel.is_cancelled() {
-                    drop(f);
-                    let _ = std::fs::remove_file(&out);
-                    bail!("cancelled");
-                }
-                let n = limited.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                entry_written += n as u64;
-                if entry_written > remaining {
-                    drop(f);
-                    let _ = std::fs::remove_file(&out);
-                    bail!("archive too large when unpacked");
-                }
-                f.write_all(&buf[..n])?;
-                if by_mb {
-                    let mb = ((written + entry_written) / MIB).min(total_units as u64) as usize;
-                    if mb != last_mb {
-                        last_mb = mb;
-                        on_progress(stage, Progress { done: mb, total: total_units });
-                    }
+            f.write_all(&buf[..n])?;
+            if by_mb {
+                let mb = ((written + entry_written) / MIB).min(total_units as u64) as usize;
+                if mb != last_mb {
+                    last_mb = mb;
+                    on_progress(stage, Progress { done: mb, total: total_units });
                 }
             }
-            written += entry_written;
-            done_files += 1;
-            if !by_mb && total_units > 0 {
-                on_progress(stage, Progress { done: done_files.min(total_units), total: total_units });
-            }
+        }
+        written += entry_written;
+        done_files += 1;
+        if !by_mb && total_units > 0 {
+            on_progress(stage, Progress { done: done_files.min(total_units), total: total_units });
         }
     }
     if total_units > 0 {
@@ -242,18 +425,67 @@ pub async fn import_mrpack(
 
     let res: Result<()> = async {
         let mut jobs = Vec::new();
+        let mut hash_to_file: HashMap<String, String> = HashMap::new();
         for f in &idx.files {
             if f.env.as_ref().and_then(|e| e.get("client")).is_some_and(|c| c == "unsupported") {
                 continue;
             }
             let url = f.downloads.iter().find(|u| pack_host_allowed(u)).with_context(|| format!("no allowed download host for {}", f.path))?;
             let sha1 = f.hashes.get("sha1").context("file without sha1")?.clone();
-            jobs.push(Job { url: url.clone(), dest: safe_join(&game, &f.path)?, sha1: Some(sha1), size: f.file_size });
+            let dest = safe_join(&game, &f.path)?;
+            if let Some(leaf) = dest.file_name().and_then(|n| n.to_str()) {
+                hash_to_file.insert(sha1.to_ascii_lowercase(), crate::paths::base_name(leaf).to_string());
+            }
+            jobs.push(Job { url: url.clone(), dest, sha1: Some(sha1), size: f.file_size });
         }
         let (a, g, c, cb) = (file.to_path_buf(), game.clone(), cancel.clone(), on_progress.clone());
         tokio::task::spawn_blocking(move || extract_prefixes(&a, &["overrides", "client-overrides"], &g, &c, cb.as_ref())).await??;
         if !jobs.is_empty() {
-            cancel.run(download_all(client, jobs, concurrency, |p| on_progress("pack", p))).await?;
+            // We already have every file's SHA-1 in modrinth.index.json: resolve Modrinth titles
+            // and icons in parallel with the downloads so mods.json is ready immediately without
+            // re-hashing every jar from disk afterwards.
+            let meta_cancel = Cancel::default();
+            let dl_cancel = meta_cancel.clone();
+            let dl_fut = async {
+                let r = cancel.run(download_all(client, jobs, concurrency, |p| on_progress("pack", p))).await;
+                if r.is_err() {
+                    dl_cancel.trigger();
+                }
+                r
+            };
+            let meta_fut = async {
+                let _ = cancel
+                    .run(meta_cancel.run(async {
+                        let hashes: Vec<String> = hash_to_file.keys().cloned().collect();
+                        let chunks: Vec<Vec<String>> = hashes.chunks(400).map(|ch| ch.to_vec()).collect();
+                        let mut found_stream = stream::iter(chunks)
+                            .map(|ch| async move { crate::modrinth::projects_by_hash(client, &ch).await.unwrap_or_default() })
+                            .buffer_unordered(4);
+                        let mut project_of = HashMap::new();
+                        while let Some(m) = found_stream.next().await {
+                            project_of.extend(m);
+                        }
+                        let ids: Vec<String> = project_of.values().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                        if ids.is_empty() {
+                            return Ok(());
+                        }
+                        let Ok(infos) = crate::modrinth::projects(client, &ids).await else { return Ok(()) };
+                        let info_map: HashMap<String, crate::modrinth::Project> = infos.into_iter().map(|p| (p.id.clone(), p)).collect();
+                        let mut mod_idx = crate::mods::Index::new();
+                        for (hash, pid) in project_of {
+                            if let (Some(file), Some(p)) = (hash_to_file.get(&hash.to_ascii_lowercase()), info_map.get(&pid)) {
+                                mod_idx.insert(file.clone(), crate::mods::Entry { project_id: pid, title: p.title.clone(), icon: p.icon_url.clone(), manual: false });
+                            }
+                        }
+                        if !mod_idx.is_empty() {
+                            let _ = crate::mods::write_index(dirs, &inst.id, &mod_idx).await;
+                        }
+                        Ok(())
+                    }))
+                    .await;
+            };
+            let (dl_res, ()) = tokio::join!(dl_fut, meta_fut);
+            dl_res?;
         }
         if cancel.is_cancelled() {
             bail!("cancelled");
@@ -324,12 +556,11 @@ async fn write_missing(dirs: &Dirs, id: &str, list: &[ManualFile]) {
     }
 }
 
-/// Files of the modpack that still have to be added by hand. A file drops off the list as soon as it is in its folder.
-pub async fn missing(dirs: &Dirs, id: &str) -> Vec<ManualFile> {
+pub(crate) fn missing_sync(dirs: &Dirs, id: &str) -> Vec<ManualFile> {
     if !crate::paths::valid_id(id) {
         return Vec::new();
     }
-    let Ok(b) = tokio::fs::read(missing_path(dirs, id)).await else { return Vec::new() };
+    let Ok(b) = std::fs::read(missing_path(dirs, id)) else { return Vec::new() };
     let all: Vec<ManualFile> = serde_json::from_slice(&b).unwrap_or_default();
     let game = instance::game_dir(dirs, id);
     let mut still = Vec::new();
@@ -341,9 +572,21 @@ pub async fn missing(dirs: &Dirs, id: &str) -> Vec<ManualFile> {
         }
     }
     if still.len() != all.len() {
-        write_missing(dirs, id, &still).await;
+        let p = missing_path(dirs, id);
+        if still.is_empty() {
+            let _ = std::fs::remove_file(p);
+        } else if let Ok(bytes) = serde_json::to_vec(&still) {
+            let _ = std::fs::write(p, bytes);
+        }
     }
     still
+}
+
+/// Files of the modpack that still have to be added by hand. A file drops off the list as soon as it is in its folder.
+pub async fn missing(dirs: &Dirs, id: &str) -> Vec<ManualFile> {
+    let dirs = dirs.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || missing_sync(&dirs, &id)).await.unwrap_or_default()
 }
 
 /// Stops listing a file as missing (the user does not want it).
@@ -391,31 +634,95 @@ pub async fn import_curseforge_zip(
 
     let res: Result<Vec<ManualFile>> = async {
         let req: Vec<&CfFile> = m.files.iter().filter(|f| f.required).collect();
-        let ids: Vec<u32> = req.iter().map(|f| f.file_id).collect();
-        let proj: Vec<u32> = req.iter().map(|f| f.project_id).collect();
-        let mut infos = Vec::new();
-        for chunk in ids.chunks(200) {
-            infos.extend(cancel.run(cf.files(client, chunk)).await?);
-        }
-        let mut class_of: HashMap<u32, Option<u32>> = HashMap::new();
-        for chunk in proj.chunks(200) {
-            for md in cancel.run(cf.mods(client, chunk)).await? {
-                class_of.insert(md.id, md.class_id);
+        let file_chunks: Vec<Vec<u32>> = req.iter().map(|f| f.file_id).collect::<Vec<_>>().chunks(200).map(|c| c.to_vec()).collect();
+        let mut unique_proj: Vec<u32> = req.iter().map(|f| f.project_id).collect();
+        unique_proj.sort_unstable();
+        unique_proj.dedup();
+        let proj_chunks: Vec<Vec<u32>> = unique_proj.chunks(200).map(|c| c.to_vec()).collect();
+
+        let local_cancel = Cancel::default();
+        let fwd = tokio::spawn({
+            let c = cancel.clone();
+            let u = local_cancel.clone();
+            async move {
+                c.cancelled().await;
+                u.trigger();
             }
-        }
+        });
+        let files_fut = local_cancel.run(async {
+            let mut results = stream::iter(file_chunks)
+                .map(|chunk| async move { cf.files(client, &chunk).await })
+                .buffer_unordered(4);
+            let mut out = Vec::new();
+            while let Some(r) = results.next().await {
+                out.extend(r?);
+            }
+            Ok(out)
+        });
+        let mods_fut = local_cancel.run(async {
+            let mut results = stream::iter(proj_chunks)
+                .map(|chunk| async move { cf.mods(client, &chunk).await })
+                .buffer_unordered(4);
+            let mut out = HashMap::new();
+            while let Some(r) = results.next().await {
+                for md in r? {
+                    out.insert(md.id, md);
+                }
+            }
+            Ok(out)
+        });
+        let (a, g, ov, u_c, cb) = (file.to_path_buf(), game.clone(), m.overrides.clone(), local_cancel.clone(), on_progress.clone());
+        let unpack_handle = tokio::task::spawn_blocking(move || extract_prefixes(&a, &[ov.as_str()], &g, &u_c, cb.as_ref()));
+
+        // Always await `unpack_handle` to completion (after signalling `local_cancel` on API failure)
+        // so background extraction threads never race with `instance::delete`.
+        let api_cancel = local_cancel.clone();
+        let api_fut = async {
+            let r = tokio::try_join!(files_fut, mods_fut);
+            if r.is_err() {
+                api_cancel.trigger();
+            }
+            r
+        };
+        let unpack_fut = async {
+            let r = unpack_handle.await;
+            if !matches!(r, Ok(Ok(_))) {
+                local_cancel.trigger();
+            }
+            r
+        };
+        let (api_res, unpack_res) = tokio::join!(api_fut, unpack_fut);
+        fwd.abort();
+        let (infos, mods_by_id) = api_res?;
+        unpack_res??;
+
         let (mut jobs, mut manual) = (Vec::new(), Vec::new());
+        let mut mod_idx = crate::mods::Index::new();
         for fi in infos {
-            let folder = curseforge::folder_for_class(class_of.get(&fi.mod_id).copied().flatten());
+            let md = mods_by_id.get(&fi.mod_id);
+            let folder = curseforge::folder_for_class(md.and_then(|m| m.class_id));
             match &fi.download_url {
                 Some(u) if pack_host_allowed(u) => {
                     let dest = safe_join(&game.join(folder), &fi.file_name)?;
+                    if let Some(m) = md {
+                        mod_idx.insert(
+                            crate::paths::base_name(&fi.file_name).to_string(),
+                            crate::mods::Entry {
+                                project_id: format!("cf:{}", m.id),
+                                title: m.name.clone(),
+                                icon: m.logo.as_ref().map(|l| l.thumbnail_url.clone()),
+                                manual: false,
+                            },
+                        );
+                    }
                     jobs.push(Job { url: u.clone(), dest, sha1: fi.sha1(), size: Some(fi.file_length) });
                 }
                 _ => manual.push(ManualFile { name: fi.file_name.clone(), project_id: fi.mod_id, folder: folder.to_string() }),
             }
         }
-        let (a, g, ov, c, cb) = (file.to_path_buf(), game.clone(), m.overrides.clone(), cancel.clone(), on_progress.clone());
-        tokio::task::spawn_blocking(move || extract_prefixes(&a, &[ov.as_str()], &g, &c, cb.as_ref())).await??;
+        if !mod_idx.is_empty() {
+            let _ = crate::mods::write_index(dirs, &inst.id, &mod_idx).await;
+        }
         if !jobs.is_empty() {
             cancel.run(download_all(client, jobs, concurrency, |p| on_progress("pack", p))).await?;
         }
@@ -508,9 +815,15 @@ pub async fn contents_modrinth(dirs: &Dirs, client: &reqwest::Client, project: &
     let _ = tokio::fs::remove_file(&path).await;
     let files = mr_files(&raw?)?;
     let hashes: Vec<String> = files.iter().filter_map(|(_, h)| h.clone()).collect();
+    let hash_chunks: Vec<Vec<String>> = hashes.chunks(400).map(|c| c.to_vec()).collect();
+    let hash_results: Vec<Result<HashMap<String, String>>> = stream::iter(hash_chunks)
+        .map(|chunk| async move { crate::modrinth::projects_by_hash(client, &chunk).await })
+        .buffer_unordered(4)
+        .collect()
+        .await;
     let mut project_of = HashMap::new();
-    for chunk in hashes.chunks(400) {
-        project_of.extend(crate::modrinth::projects_by_hash(client, chunk).await?);
+    for res in hash_results {
+        project_of.extend(res?);
     }
     let ids: Vec<String> = project_of.values().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let infos: HashMap<String, crate::modrinth::Project> = crate::modrinth::projects(client, &ids).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
@@ -539,9 +852,15 @@ pub async fn contents_curseforge(dirs: &Dirs, client: &reqwest::Client, cf: &Cur
     let raw = tokio::task::spawn_blocking(move || read_entry(&p, "manifest.json")).await?;
     let _ = tokio::fs::remove_file(&path).await;
     let ids = cf_project_ids(&raw?)?;
+    let chunks: Vec<Vec<u32>> = ids.chunks(200).map(|c| c.to_vec()).collect();
+    let results: Vec<Result<Vec<curseforge::Mod>>> = stream::iter(chunks)
+        .map(|chunk| async move { cf.mods(client, &chunk).await })
+        .buffer_unordered(4)
+        .collect()
+        .await;
     let mut out = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(200) {
-        for m in cf.mods(client, chunk).await? {
+    for res in results {
+        for m in res? {
             let kind = match curseforge::folder_for_class(m.class_id) {
                 "resourcepacks" => "resourcepack",
                 "shaderpacks" => "shader",
@@ -556,11 +875,11 @@ pub async fn contents_curseforge(dirs: &Dirs, client: &reqwest::Client, cf: &Cur
 
 /// Decide by content, not by extension, which pack format a file is.
 pub fn detect(file: &Path) -> Result<&'static str> {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(file)?)?;
-    if z.by_name("modrinth.index.json").is_ok() {
+    let z = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, std::fs::File::open(file)?))?;
+    if z.index_for_name("modrinth.index.json").is_some() {
         return Ok("mrpack");
     }
-    if z.by_name("manifest.json").is_ok() {
+    if z.index_for_name("manifest.json").is_some() {
         return Ok("curseforge");
     }
     bail!("not a Modrinth or CurseForge modpack")
@@ -826,6 +1145,34 @@ mod contents_tests {
         let raw = br#"{"minecraft":{"version":"1.20.1","modLoaders":[]},"name":"p","files":[
             {"projectID":5,"fileID":1},{"projectID":5,"fileID":2},{"projectID":3,"fileID":9,"required":false},{"projectID":2,"fileID":4}]}"#;
         assert_eq!(cf_project_ids(raw).unwrap(), [2, 5]);
+    }
+
+    #[test]
+    fn parallel_extract_preserves_override_order_and_limits() {
+        let dir = std::env::temp_dir().join(format!("gn-par-unpack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("pack.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            // Put client-overrides FIRST in zip order to verify prefix precedence still beats entry order.
+            zw.start_file("client-overrides/config/shared.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"client-wins").unwrap();
+            for i in 0..16 {
+                zw.start_file(format!("overrides/config/f{i}.txt"), zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(format!("val-{i}").as_bytes()).unwrap();
+            }
+            zw.start_file("overrides/config/shared.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"base-loses").unwrap();
+            zw.finish().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_prefixes(&archive, &["overrides", "client-overrides"], &out, &Cancel::default(), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("config/shared.txt")).unwrap(), "client-wins");
+        for i in 0..16 {
+            assert_eq!(std::fs::read_to_string(out.join(format!("config/f{i}.txt"))).unwrap(), format!("val-{i}"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

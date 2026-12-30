@@ -1,5 +1,9 @@
 use anyhow::{bail, Result};
+use futures_util::{stream, StreamExt};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// Parse `java -version` output: `"1.8.0_392"` -> 8, `"21.0.1"` -> 21.
@@ -28,42 +32,135 @@ fn major_from_release(java: &std::path::Path) -> Option<u32> {
     parse_major(line)
 }
 
+const JAVA_CACHE_CAP: usize = 128;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type ReleaseCacheKey = (PathBuf, u64, u128);
+type ReleaseCache = Mutex<HashMap<ReleaseCacheKey, u32>>;
+type ProbeCache = Mutex<HashMap<PathBuf, (u64, u128, Instant, u32)>>;
+
+fn release_cache() -> &'static ReleaseCache {
+    static CACHE: OnceLock<ReleaseCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_cache() -> &'static ProbeCache {
+    static CACHE: OnceLock<ProbeCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_nanos(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos())
+}
+
+fn release_major_cached(java: &std::path::Path) -> Option<u32> {
+    if !java.is_file() {
+        return None;
+    }
+    let rel = java.parent()?.parent()?.join("release");
+    let meta = std::fs::metadata(&rel).ok()?;
+    let key = file_mtime_nanos(&meta).map(|mt| (rel.clone(), meta.len(), mt));
+    if let Some(k) = &key {
+        if let Ok(cache) = release_cache().lock() {
+            if let Some(&m) = cache.get(k) {
+                return Some(m);
+            }
+        }
+    }
+    let m = major_from_release(java)?;
+    if let Some(k) = key {
+        if let Ok(mut cache) = release_cache().lock() {
+            if cache.len() >= JAVA_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(k, m);
+        }
+    }
+    Some(m)
+}
+
+fn probe_stamp(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < 4096 {
+        return None;
+    }
+    Some((meta.len(), file_mtime_nanos(&meta)?))
+}
+
+fn cached_probe_major(path: &std::path::Path) -> Option<u32> {
+    let (len, mt) = probe_stamp(path)?;
+    let cache = probe_cache().lock().ok()?;
+    let &(clen, cmt, at, major) = cache.get(path)?;
+    (clen == len && cmt == mt && at.elapsed() < PROBE_CACHE_TTL).then_some(major)
+}
+
 async fn major_of(path: &PathBuf) -> Option<u32> {
-    if let Some(m) = major_from_release(path) {
+    let p_check = path.clone();
+    let (stamp, fast) = tokio::task::spawn_blocking(move || {
+        if let Some(m) = release_major_cached(&p_check) {
+            return (None, Some(m));
+        }
+        let st = probe_stamp(&p_check);
+        if let Some((len, mt)) = st {
+            if let Ok(cache) = probe_cache().lock() {
+                if let Some(&(clen, cmt, at, m)) = cache.get(&p_check) {
+                    if clen == len && cmt == mt && at.elapsed() < PROBE_CACHE_TTL {
+                        return (st, Some(m));
+                    }
+                }
+            }
+        }
+        (st, None)
+    })
+    .await
+    .ok()?;
+    if let Some(m) = fast {
         return Some(m);
     }
     let mut cmd = Command::new(path);
     cmd.arg("-version");
     crate::paths::hide_console(&mut cmd);
     let out = cmd.output().await.ok()?;
-    parse_major(&String::from_utf8_lossy(&out.stderr))
+    let m = parse_major(&String::from_utf8_lossy(&out.stderr))?;
+    if let Some((len, mt)) = stamp {
+        if let Ok(mut cache) = probe_cache().lock() {
+            if cache.len() >= JAVA_CACHE_CAP && !cache.contains_key(path) {
+                cache.clear();
+            }
+            cache.insert(path.clone(), (len, mt, Instant::now(), m));
+        }
+    }
+    Some(m)
 }
 
 fn candidates(preferred: Option<&str>, runtimes: &std::path::Path) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    let mut seen = HashSet::new();
     let mut c = Vec::new();
-    if let Some(p) = preferred.filter(|p| !p.is_empty()) {
-        c.push(PathBuf::from(p));
-    }
-    if let Ok(rd) = std::fs::read_dir(runtimes) {
-        for e in rd.flatten() {
-            c.push(e.path().join("bin").join(exe));
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            c.push(p);
         }
+    };
+    if let Some(p) = preferred.filter(|p| !p.is_empty()) {
+        push(PathBuf::from(p));
     }
     if let Ok(rd) = std::fs::read_dir(runtimes) {
         for e in rd.flatten() {
-            c.push(e.path().join("jre.bundle/Contents/Home/bin").join(exe));
+            let base = e.path();
+            push(base.join("bin").join(exe));
+            push(base.join("jre.bundle/Contents/Home/bin").join(exe));
         }
     }
     if let Ok(h) = std::env::var("JAVA_HOME") {
-        c.push(PathBuf::from(h).join("bin").join(exe));
+        push(PathBuf::from(h).join("bin").join(exe));
     }
     if let Ok(rd) = std::fs::read_dir("/usr/lib/jvm") {
         for e in rd.flatten() {
-            c.push(e.path().join("bin").join(exe));
+            push(e.path().join("bin").join(exe));
         }
     }
-    c.push(PathBuf::from(exe));
+    push(PathBuf::from(exe));
     c
 }
 
@@ -77,15 +174,111 @@ fn acceptable(required: u32, found: u32) -> bool {
 /// `acceptable` (games that need Java 8 never get a newer one).
 pub async fn find(required: u32, preferred: Option<&str>, runtimes: &std::path::Path) -> Result<PathBuf> {
     let chosen = preferred.filter(|p| !p.is_empty()).map(PathBuf::from);
+    if let Some(p) = &chosen {
+        if let Some(m) = major_of(p).await {
+            if acceptable(required, m) {
+                return Ok(p.clone());
+            }
+        }
+    }
+    let pref_owned = preferred.map(str::to_string);
+    let rt_owned = runtimes.to_path_buf();
+    let chosen_clone = chosen.clone();
+    // Fast pass: inspect every candidate's release file and in-memory cache in one blocking call
+    // while strictly preserving candidate priority order.
+    enum Cand {
+        Known(PathBuf, u32),
+        Probe(PathBuf),
+    }
+    let cands = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut seen_probe = false;
+        for p in candidates(pref_owned.as_deref(), &rt_owned) {
+            if chosen_clone.as_ref() == Some(&p) {
+                continue;
+            }
+            let found = release_major_cached(&p).or_else(|| cached_probe_major(&p));
+            match found {
+                Some(m) if m == required => {
+                    out.push(Cand::Known(p, m));
+                    // Nothing after an exact match can beat it; stop scanning lower-priority candidates.
+                    break;
+                }
+                Some(m) => out.push(Cand::Known(p, m)),
+                None if p.is_file() || p.components().count() == 1 => {
+                    seen_probe = true;
+                    out.push(Cand::Probe(p));
+                }
+                None => {}
+            }
+        }
+        let _ = seen_probe;
+        out
+    })
+    .await?;
+
+    // Fast path: if there are no candidates needing a subprocess probe, resolve immediately.
+    let probe_indices: Vec<(usize, PathBuf)> = cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            Cand::Probe(p) => Some((i, p.clone())),
+            Cand::Known(_, _) => None,
+        })
+        .collect();
+    if probe_indices.is_empty() {
+        let mut best: Option<(u32, PathBuf)> = None;
+        for c in cands {
+            if let Cand::Known(p, m) = c {
+                if m == required {
+                    return Ok(p);
+                }
+                if acceptable(required, m) && best.as_ref().is_none_or(|(bm, _)| m < *bm) {
+                    best = Some((m, p));
+                }
+            }
+        }
+        return match best {
+            Some((_, p)) => Ok(p),
+            None if required <= 8 => bail!("Java 8 not found. Install it or set a Java path in the settings."),
+            None => bail!("Java {required} or newer not found. Install it or set a Java path in the settings."),
+        };
+    }
+
+    // Probe in priority order via `buffered(4)`, short-circuiting on the first exact match.
+    let mut resolved: Vec<Option<(PathBuf, Option<u32>)>> = cands
+        .into_iter()
+        .map(|c| match c {
+            Cand::Known(p, m) => Some((p, Some(m))),
+            Cand::Probe(_) => None,
+        })
+        .collect();
+    let mut stream = stream::iter(probe_indices)
+        .map(|(idx, p)| async move {
+            let m = major_of(&p).await;
+            (idx, p, m)
+        })
+        .buffered(4);
+    let mut cursor = 0usize;
     let mut best: Option<(u32, PathBuf)> = None;
-    for p in candidates(preferred, runtimes) {
-        let Some(m) = major_of(&p).await else { continue };
-        if m == required || (chosen.as_ref() == Some(&p) && acceptable(required, m)) {
-            return Ok(p);
+    loop {
+        while cursor < resolved.len() {
+            let Some((p, m)) = resolved[cursor].take() else { break };
+            cursor += 1;
+            if let Some(m) = m {
+                if m == required {
+                    return Ok(p);
+                }
+                if acceptable(required, m) && best.as_ref().is_none_or(|(bm, _)| m < *bm) {
+                    best = Some((m, p));
+                }
+            }
         }
-        if acceptable(required, m) && best.as_ref().is_none_or(|(bm, _)| m < *bm) {
-            best = Some((m, p));
+        if cursor >= resolved.len() {
+            break;
         }
+        let Some((idx, p, m)) = stream.next().await else { break };
+        resolved[idx] = Some((p, m));
     }
     match best {
         Some((_, p)) => Ok(p),
@@ -178,12 +371,13 @@ pub async fn install_runtime(
     }
     let manifest: RtManifest = serde_json::from_slice(&text)?;
     let root = runtimes.join(component);
+    let mut dirs_to_create = Vec::new();
     let mut jobs = Vec::new();
     let mut exec = Vec::new();
     for (rel, f) in &manifest.files {
         let dest = crate::download::safe_join(&root, rel)?;
         match f.kind.as_str() {
-            "directory" => tokio::fs::create_dir_all(&dest).await?,
+            "directory" => dirs_to_create.push(dest),
             "file" => {
                 let Some(d) = &f.downloads else { continue };
                 if !mojang_host(&d.raw.url) {
@@ -197,11 +391,27 @@ pub async fn install_runtime(
             _ => {} // links are not needed to run java
         }
     }
-    crate::download::download_all(client, jobs, 8, on_progress).await?;
+    if !dirs_to_create.is_empty() {
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            for d in dirs_to_create {
+                std::fs::create_dir_all(d)?;
+            }
+            Ok(())
+        })
+        .await??;
+    }
+    crate::download::download_all(client, jobs, 16, on_progress).await?;
     #[cfg(unix)]
-    for p in exec {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).await?;
+    if !exec.is_empty() {
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = std::fs::Permissions::from_mode(0o755);
+            for p in exec {
+                std::fs::set_permissions(&p, perm.clone())?;
+            }
+            Ok(())
+        })
+        .await??;
     }
     #[cfg(not(unix))]
     let _ = exec;

@@ -19,13 +19,12 @@ pub(crate) struct ContentItem {
 
 #[tauri::command]
 pub(crate) async fn list_content(app: State<'_, App>, id: String) -> R<Vec<ContentItem>> {
-    let mods = core::mods::list(&app.dirs, &id).await.map_err(err)?;
-    let packs = core::content::list(&app.dirs, &id).await.map_err(err)?;
+    let (mods, packs, missing) = core::content::list_bundle(&app.dirs, &id).await.map_err(err)?;
     Ok(mods
         .into_iter()
         .map(|m| ContentItem { kind: "mod", file: m.file, world: None, enabled: m.enabled, size: m.size, title: m.title, project_id: m.project_id, icon: m.icon, manual: m.manual, group: m.group, missing: false, cf_id: None })
         .chain(packs.into_iter().map(|c| ContentItem { kind: c.kind, file: c.file, world: c.world, enabled: c.enabled, size: c.size, title: c.title, project_id: c.project_id, icon: c.icon, manual: c.manual, group: c.group, missing: false, cf_id: None }))
-        .chain(core::packs::missing(&app.dirs, &id).await.into_iter().map(|m| {
+        .chain(missing.into_iter().map(|m| {
             let kind = match m.folder.as_str() {
                 "resourcepacks" => "resourcepack",
                 "shaderpacks" => "shader",
@@ -74,8 +73,34 @@ pub(crate) fn open_console_window(handle: &AppHandle, id: &str, name: &str) {
 }
 
 /// Title pictures of the Minecraft releases, from the feed Mojang's own launcher uses: (version, image url).
+/// Cached on disk for 24 hours (compact ~15 KB instead of re-fetching Mojang's multi-MB feed every launch).
 #[tauri::command]
 pub(crate) async fn version_images(app: State<'_, App>) -> R<Vec<(String, String)>> {
+    let mut guard = app.version_images_cache.lock().await;
+    if let Some((at, list)) = guard.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(60 * 60) {
+            return Ok(list.clone());
+        }
+    }
+    let cache_path = app.dirs.cache().join("version-images.json");
+    let cp = cache_path.clone();
+    if let Ok(Some(list)) = tokio::task::spawn_blocking(move || -> Option<Vec<(String, String)>> {
+        let meta = std::fs::metadata(&cp).ok()?;
+        if meta.modified().ok()?.elapsed().ok()? >= std::time::Duration::from_secs(24 * 60 * 60) {
+            return None;
+        }
+        let parsed: Vec<(String, String)> = serde_json::from_slice(&std::fs::read(&cp).ok()?).ok()?;
+        let valid: Vec<(String, String)> = parsed
+            .into_iter()
+            .filter(|(_, u)| u.starts_with("https://launchercontent.mojang.com/v2/images/") && !u.contains(".."))
+            .collect();
+        (!valid.is_empty()).then_some(valid)
+    })
+    .await
+    {
+        *guard = Some((std::time::Instant::now(), list.clone()));
+        return Ok(list);
+    }
     #[derive(serde::Deserialize)]
     struct Feed { entries: Vec<Entry> }
     #[derive(serde::Deserialize)]
@@ -83,12 +108,27 @@ pub(crate) async fn version_images(app: State<'_, App>) -> R<Vec<(String, String
     #[derive(serde::Deserialize)]
     struct Img { url: String }
     let feed: Feed = app.http.get("https://launchercontent.mojang.com/v2/javaPatchNotes.json").send().await.map_err(err)?.error_for_status().map_err(err)?.json().await.map_err(err)?;
-    Ok(feed
+    let list: Vec<(String, String)> = feed
         .entries
         .into_iter()
         .filter(|e| e.kind == "release" || e.kind == "snapshot")
         .filter_map(|e| e.image.filter(|i| i.url.starts_with("/v2/images/") && !i.url.contains("..")).map(|i| (e.version, format!("https://launchercontent.mojang.com{}", i.url))))
-        .collect())
+        .collect();
+    *guard = Some((std::time::Instant::now(), list.clone()));
+    drop(guard);
+    if let Ok(bytes) = serde_json::to_vec(&list) {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(p) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let tmp = cache_path.with_extension(format!("json.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &cache_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        })
+        .await;
+    }
+    Ok(list)
 }
 
 #[tauri::command]

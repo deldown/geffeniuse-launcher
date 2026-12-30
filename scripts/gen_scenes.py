@@ -152,7 +152,7 @@ def season(name, tod):
     cv = Canvas()
     cv.sky(SKY[tod])
     rr = random.Random(sum(map(ord, name)) + 7)
-    if tod == "night":
+    if tod == "night" and name != "winter":  # winter has falling snow on top: still white pixels look like stuck flakes
         for _ in range(16):
             cv.put(rr.randrange(W), rr.randrange(0, 8), '#dbe8ff')
     f = SHADE[tod]
@@ -199,18 +199,13 @@ def season(name, tod):
                 cv.put(x, near[x] - 1 + rr.randrange(2), shade(rr.choice(['#c0392b', '#e8741a', '#e8b21a']), f + .1))
         for _ in range(9):
             cv.put(rr.randrange(W), rr.randrange(10, 28), shade(rr.choice(['#c0392b', '#e8741a', '#e8b21a']), min(1, f + .2)))
-    if name == "winter":
-        for _ in range(26):
-            cv.put(rr.randrange(W), rr.randrange(0, 30), shade('#ffffff', min(1, f + .3)))
     cv.svg(f"{name}-{tod}")
 
 
 def christmas():
     cv = Canvas()
     cv.sky(['#0a1230', '#101c46', '#18285c', '#223670', '#2e4686', '#3d5a9c', '#5a78b4', '#7e98c8'])
-    rr = random.Random(24)
-    for _ in range(22):
-        cv.put(rr.randrange(W), rr.randrange(0, 12), '#e6f0ff')
+    # no stars here: under the falling snow they look like flakes that got stuck
     cv.disk(22, 9, 7, '#f4f1e2'); cv.disk(22, 9, 5, '#e2deca')
     cv.clouds([(48, 6, 12), (88, 14, 10)], '#2b3a6a', '#222f58')
     cv.hills(25, 4, 5, '#5a6f9c', '#7a8fb8', 1)

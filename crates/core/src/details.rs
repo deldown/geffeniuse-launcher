@@ -181,9 +181,9 @@ pub async fn fetch(client: &reqwest::Client, cf_key: &str, source: &str, id: &st
         "curseforge" => {
             let n: u32 = id.parse()?;
             let cf = CurseForge::new(cf_key);
-            let get = |path: String| cf.get_json(client, path);
-            let m = get(format!("/mods/{n}")).await?;
-            let d = get(format!("/mods/{n}/description")).await.ok();
+            let (m_res, d_res) = tokio::join!(cf.get_json(client, format!("/mods/{n}")), cf.get_json(client, format!("/mods/{n}/description")));
+            let m = m_res?;
+            let d = d_res.ok();
             Ok(from_curseforge(&m["data"], d.as_ref().and_then(|d| d["data"].as_str()).unwrap_or_default()))
         }
         _ => bail!("unknown source"),

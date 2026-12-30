@@ -13,7 +13,7 @@ pub(crate) struct VersionOption {
 
 #[tauri::command]
 pub(crate) async fn minecraft_versions(app: State<'_, App>) -> R<Vec<VersionOption>> {
-    let m = core::mojang::manifest(&app.http).await.map_err(err)?;
+    let m = core::mojang::manifest_cached(&app.dirs, &app.http).await.map_err(err)?;
     let (snap, exp, april) = {
         let s = app.settings.lock().await;
         (s.show_snapshots, s.show_experimental, s.show_april_fools)
@@ -129,8 +129,14 @@ pub(crate) async fn finish_run(handle: &AppHandle, id: &str, code: Option<i32>, 
 pub(crate) fn adopt_run(handle: AppHandle, runtime: tokio::runtime::Handle, found: core::running::Found) {
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     if found.alive {
-        handle.state::<App>().discord.game(&found.id, true);
-        handle.state::<App>().runs.lock().unwrap().insert(found.id.clone(), cancel.clone());
+        let app = handle.state::<App>();
+        let mut runs = app.runs.lock().unwrap();
+        if runs.contains_key(&found.id) {
+            return;
+        }
+        runs.insert(found.id.clone(), cancel.clone());
+        drop(runs);
+        app.discord.game(&found.id, true);
     }
     runtime.spawn(async move {
         let dirs = handle.state::<App>().dirs.clone();
@@ -178,21 +184,35 @@ pub(crate) fn adopt_run(handle: AppHandle, runtime: tokio::runtime::Handle, foun
     });
 }
 
+async fn wait_adopted(app: &App) {
+    let mut ready = app.adopted_ready.clone();
+    if !*ready.borrow() {
+        let _ = ready.wait_for(|v| *v).await;
+    }
+}
+
 /// Ids of the instances whose game is running right now (not just preparing).
 #[tauri::command]
 pub(crate) async fn running_instances(app: State<'_, App>) -> R<Vec<String>> {
+    wait_adopted(&app).await;
     let ids: Vec<String> = app.runs.lock().unwrap().keys().cloned().collect();
-    let mut out = Vec::new();
-    for id in ids {
-        if core::running::read(&app.dirs, &id).await.is_some() {
-            out.push(id);
-        }
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
+    let dirs = app.dirs.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        ids.into_iter()
+            .filter(|id| core::paths::valid_id(id) && dirs.instance(id).join("running.json").is_file())
+            .collect()
+    })
+    .await
+    .map_err(err)?;
     Ok(out)
 }
 
 #[tauri::command]
 pub(crate) async fn launch_instance(app: State<'_, App>, handle: AppHandle, id: String, join: Option<core::launch::Join>, extra: Option<bool>) -> R<Option<&'static str>> {
+    wait_adopted(&app).await;
     if extra == Some(true) {
         return launch_extra(&app, &handle, &id).await.map(|()| None);
     }
@@ -334,6 +354,7 @@ pub(crate) async fn start_game(app: &App, handle: &AppHandle, inst: &Instance, c
 
 #[tauri::command]
 pub(crate) async fn stop_instance(app: State<'_, App>, id: String) -> R<()> {
+    wait_adopted(&app).await;
     let extra = format!("{id}#");
     let handles: Vec<_> = app.runs.lock().unwrap().iter()
         .filter(|(key, _)| *key == &id || key.starts_with(&extra))

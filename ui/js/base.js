@@ -4,16 +4,29 @@ const { listen } = window.__TAURI__.event;
 
 // No innerHTML anywhere: all text goes through text nodes.
 const TRANSLATED_ATTRS = new Set(["placeholder", "title", "aria-label", "alt"]);
+const COMPACT_FMT = new Intl.NumberFormat(undefined, { notation: "compact" });
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+function appendKid(el, kid) {
+  if (kid == null || kid === false) return;
+  if (Array.isArray(kid)) {
+    for (let i = 0; i < kid.length; i++) appendKid(el, kid[i]);
+  } else {
+    el.appendChild(kid.nodeType ? kid : document.createTextNode(tr(String(kid))));
+  }
+}
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v == null || v === false) continue;
-    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
-    else if (k === "class") el.className = v;
-    else if (k === "checked" || k === "value" || k === "disabled" || k === "hidden") el[k] = v;
-    else el.setAttribute(k, v === true ? "" : TRANSLATED_ATTRS.has(k) ? tr(String(v)) : v);
+  if (props) {
+    for (const k in props) {
+      const v = props[k];
+      if (v == null || v === false) continue;
+      if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else if (k === "class") el.className = v;
+      else if (k === "checked" || k === "value" || k === "disabled" || k === "hidden") el[k] = v;
+      else el.setAttribute(k, v === true ? "" : TRANSLATED_ATTRS.has(k) ? tr(String(v)) : v);
+    }
   }
-  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(tr(String(kid))));
+  for (let i = 0; i < kids.length; i++) appendKid(el, kids[i]);
   return el;
 }
 const $ = (s) => document.querySelector(s);
@@ -41,18 +54,23 @@ const ICONS = {
   edit: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"],
   settings: ["M4 7h8", "M18 7h2", "M15 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M4 17h2", "M12 17h8", "M9 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"],
 };
+const ICON_CACHE = Object.create(null);
 function icon(name) {
-  const NS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", "ic");
-  svg.setAttribute("aria-hidden", "true");
-  for (const d of ICONS[name]) {
-    const path = document.createElementNS(NS, "path");
-    path.setAttribute("d", d);
-    svg.append(path);
+  let tmpl = ICON_CACHE[name];
+  if (!tmpl) {
+    const NS = "http://www.w3.org/2000/svg";
+    tmpl = document.createElementNS(NS, "svg");
+    tmpl.setAttribute("viewBox", "0 0 24 24");
+    tmpl.setAttribute("class", "ic");
+    tmpl.setAttribute("aria-hidden", "true");
+    for (const d of ICONS[name]) {
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", d);
+      tmpl.appendChild(path);
+    }
+    ICON_CACHE[name] = tmpl;
   }
-  return svg;
+  return tmpl.cloneNode(true);
 }
 
 const state = { settings: null, route: "home", identified: new Set(), instances: [], busy: new Set(), running: new Set(), progress: null };
@@ -145,10 +163,41 @@ function cachedList(cmd, routes) {
 }
 const listInstances = cachedList("list_instances", ["home", "library", "instance"]);
 const listScreenshots = cachedList("list_screenshots", ["shots"]);
-function refresh() { listInstances.clear(); listScreenshots.clear(); return render(); }
+function refresh() { listInstances.clear(); listScreenshots.clear(); if (typeof clearRecentCache === "function") clearRecentCache(); return render(); }
 
-let versionCache = null, accountsCache = null, accountsRevalidating = false;
+let versionCache = null, sysMemCache = null, accountsCache = null, accountsRevalidating = false;
 async function appVersion() { return versionCache ??= await call("app_version"); }
+async function systemMemoryMb() { return sysMemCache ??= await invoke("system_memory_mb").catch(() => 0); }
+let recentCache = null, recentCacheLimit = 0, recentInflight = null, recentInflightLimit = 0, recentGen = 0, recentCheckedAt = 0;
+function clearRecentCache() { recentGen++; recentCache = null; recentCacheLimit = 0; recentInflight = null; recentInflightLimit = 0; recentCheckedAt = 0; }
+function listRecent(limit) {
+  if (limit <= 0) return Promise.resolve([]);
+  const read = (bg = false) => {
+    if (recentInflight && recentInflightLimit === limit) return recentInflight;
+    if (!bg && recentCacheLimit !== limit) { recentGen++; recentCache = null; recentCacheLimit = 0; }
+    const g = recentGen;
+    recentInflightLimit = limit;
+    recentCheckedAt = Date.now();
+    const req = invoke("recent_play", { limit }).then((fresh) => {
+      if (g === recentGen) { recentCache = fresh; recentCacheLimit = limit; recentCheckedAt = Date.now(); }
+      return fresh;
+    }).catch(() => (bg && recentCacheLimit === limit ? recentCache || [] : [])).finally(() => {
+      if (recentInflight === req) { recentInflight = null; recentInflightLimit = 0; }
+    });
+    return (recentInflight = req);
+  };
+  if (recentInflight && recentInflightLimit === limit) return recentInflight;
+  if (recentCache !== null && recentCacheLimit === limit) {
+    if (Date.now() - recentCheckedAt >= CACHE_MS && !recentInflight) {
+      const g = recentGen, prev = recentCache;
+      read(true).then((fresh) => {
+        if (g === recentGen && JSON.stringify(fresh) !== JSON.stringify(prev) && state.route === "home") render();
+      });
+    }
+    return Promise.resolve(recentCache);
+  }
+  return read(false);
+}
 // Same idea for the account list: show it at once, correct it if the file changed meanwhile.
 async function listAccounts() {
   if (accountsCache) {

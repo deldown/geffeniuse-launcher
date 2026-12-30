@@ -186,14 +186,27 @@ pub struct Found {
 
 /// Everything the previous launcher session left behind.
 pub async fn scan(dirs: &Dirs) -> Vec<Found> {
-    let mut out = Vec::new();
-    for inst in instance::list(dirs).await.unwrap_or_default() {
-        if let Some(state) = read(dirs, &inst.id).await {
-            let game = instance::game_dir(dirs, &inst.id);
-            out.push(Found { alive: alive(state.pid, &game, state.started), id: inst.id, state });
+    let dirs = dirs.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dirs.instances()) else { return out };
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            if !valid_id(&id) {
+                continue;
+            }
+            let Ok(b) = std::fs::read(e.path().join("running.json")) else { continue };
+            let Ok(state) = serde_json::from_slice::<RunState>(&b) else { continue };
+            if !e.path().join("instance.json").is_file() {
+                continue;
+            }
+            let game = instance::game_dir(&dirs, &id);
+            out.push(Found { alive: alive(state.pid, &game, state.started), id, state });
         }
-    }
-    out
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// For a game that ended unseen: when it probably ended. Minecraft writes options.txt on exit.
