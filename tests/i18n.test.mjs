@@ -55,6 +55,18 @@ const MUST_TRANSLATE = [
   "Breche ab …",
   "Import abgebrochen",
   "Ein anderer Import läuft bereits",
+  "Dein Ja wurde nicht gespeichert, weil inzwischen Nein gespeichert wurde. Du kannst es in den Optionen ändern.",
+  "Deine frühere Antwort ist nicht lesbar. Wähle erst Nein, dann kannst du neu zustimmen.",
+  "Dein Nein konnte nicht sicher gespeichert werden. Bitte wähle noch einmal Nein.",
+  "Beim Start mitzählen",
+  "So wissen wir ungefähr, wie viele Leute den Launcher mit welcher Version, welchem System und aus welchem Land nutzen. Dafür gehen bei jedem Start Launcher-Version und Betriebssystem an deldown. Aus deiner IP-Adresse bestimmen wir das Land und eine Prüfsumme, die wir nach Mitternacht löschen. Die IP-Adresse speichern wir nicht.",
+  "Das ist freiwillig. Du kannst dein Ja jederzeit in den Optionen unter Updates zurücknehmen. Wenn du unter 16 bist, wähle bitte Nein.",
+  "Ja, ich bin mindestens 16",
+  "Sendet bei jedem Start Launcher-Version und Betriebssystem an deldown.",
+  "Ohne eigenen Schlüssel laufen Suchanfragen über api-geffeniuse.deldown.de. Der Dienst sieht deine IP-Adresse, gibt sie aber nicht weiter. Bilder und Dateien kommen direkt von CurseForge. Aus: nur mit eigenem Schlüssel.",
+  "Dürfen wir deine Starts zählen?",
+  "Datenschutz",
+  "Nein",
 ];
 
 test("every German UI sentence has an English translation", () => {

@@ -112,17 +112,21 @@ async function checkUpdate() {
   const playerP = invoke("player_info").catch(() => null);
   const runningP = invoke("running_instances").catch(() => []);
   const instancesP = listInstances().catch(() => []);
+  const usageP = invoke("usage_consent").catch(() => ({ available: false, answer: null, revision: "" }));
   state.settings = await settingsP;
   const recentP = state.settings.home_recent > 0 ? listRecent(state.settings.home_recent) : Promise.resolve([]);
   await loadLanguage(state.settings.language);
   applySettings();
   const [player, running] = await Promise.all([playerP, runningP, instancesP, recentP]);
   state.player = player;
+  state.usage = await usageP;
   // A game started before the launcher was closed is still running: show it as such.
   for (const id of running) { state.busy.add(id); state.running.add(id); }
   if (state.player?.skin) skinImage(state.player.skin);
   renderNav(); render();
   if (!state.settings.setup_done) showSetup();
+  else if (state.usage.available && !state.usage.unreadable && state.usage.answer === null) askUsage();
+  else countStart();
   new ResizeObserver(() => movePills(true)).observe($("#nav"));
   document.fonts?.ready.then(() => movePills(true));
   // Defer background prefetches so first paint and user input stay uncontested.

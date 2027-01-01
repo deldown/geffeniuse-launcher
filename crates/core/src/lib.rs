@@ -24,6 +24,7 @@ pub mod skin;
 pub mod sync;
 pub mod transfer;
 pub mod update;
+pub mod usage;
 pub mod worlds;
 
 pub const APP_NAME: &str = "geffeniuse";

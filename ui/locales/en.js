@@ -174,7 +174,6 @@ Object.assign(EN, { "Releases": "Releases", "Snapshots": "Snapshots", "Experimen
  "Pferde, Esel, Namensschilder und Ressourcenpakete.": "Horses, donkeys, name tags and resource packs.", "Trichter, Spender, Komparatoren und Redstone-Blöcke.": "Hoppers, droppers, comparators and redstone blocks.", "Wither, Hexen, Fledermäuse und Kommandoblöcke.": "Wither, witches, bats and command blocks.",
  "Dorfbewohner handeln mit Smaragden, dazu Einzelspieler im LAN.": "Villagers trade for emeralds, plus single player over LAN.", "Dschungel, Ozelots und ein neues Weltformat.": "Jungles, ocelots and a new world format.", "Superflache Welten und neue Sprachen.": "Superflat worlds and new languages.", "Die erste Vollversion: Ende, Enderdrache und Brauen.": "The first full release: the End, the Ender Dragon and brewing." });
 Object.assign(EN, { "Hinweise und Bildnachweis": "Notices and credits", "CurseForge über den deldown-Proxy": "CurseForge through the deldown proxy",
- "Ohne eigenen Schlüssel gehen Suchanfragen und deine IP-Adresse über api-geffeniuse.deldown.de zu CurseForge. Aus: nur mit eigenem Schlüssel.": "Without a key of your own, search requests and your IP address go through api-geffeniuse.deldown.de to CurseForge. Off: only with your own key.",
  "Geffeniuse Launcher ist ein inoffizieller Launcher von deldown. Minecraft ist eine Marke von Mojang AB / Microsoft. Verantwortlich für den Launcher ist deldown (Impressum: impressum.deldown.de, Kontakt: support@deldown.de), nicht Mojang oder Microsoft.": "Geffeniuse Launcher is an unofficial launcher by deldown. Minecraft is a trademark of Mojang AB / Microsoft. deldown (imprint: impressum.deldown.de, contact: support@deldown.de), not Mojang or Microsoft, is responsible for the launcher.",
  "Versionsbilder: ab 1.13 von Mojang (öffentlicher Feed des offiziellen Launchers); 1.6 bis 1.12 sind verkleinerte Bilder aus der Minecraft Wiki (minecraft.wiki), sie zeigen Spielmaterial von Mojang. Loader-Logos: Fabric (Fabric-Projekt), Quilt (Quilt-Projekt), Forge (Minecraft Forge), NeoForge (NeoForged), jeweils nur zur Kennzeichnung des Loaders. Schrift: Rubik (SIL Open Font License). Alle Rechte bei den jeweiligen Inhabern.": "Version pictures: from 1.13 on from Mojang (public feed of the official launcher); 1.6 to 1.12 are downsized pictures from the Minecraft Wiki (minecraft.wiki), they show Mojang game material. Loader logos: Fabric (Fabric project), Quilt (Quilt project), Forge (Minecraft Forge), NeoForge (NeoForged), each only to identify the loader. Font: Rubik (SIL Open Font License). All rights belong to their owners.",
  "Versionsbilder anzeigen": "Show version pictures", "Aus: einfache gemalte Bilder, und beim Öffnen von „Neues Modpack“ wird nichts bei Mojang geladen.": "Off: simple painted pictures, and nothing is loaded from Mojang when opening “New modpack”." });
@@ -242,6 +241,18 @@ Object.assign(EN, {
   "Breche ab …": "Cancelling…",
   "Import abgebrochen": "Import cancelled",
   "Ein anderer Import läuft bereits": "Another import is already running",
+  "Dein Ja wurde nicht gespeichert, weil inzwischen Nein gespeichert wurde. Du kannst es in den Optionen ändern.": "Your yes was not saved because No has been saved in the meantime. You can change it in Options.",
+  "Deine frühere Antwort ist nicht lesbar. Wähle erst Nein, dann kannst du neu zustimmen.": "Your earlier answer cannot be read. Choose No first, then you can agree again.",
+  "Dein Nein konnte nicht sicher gespeichert werden. Bitte wähle noch einmal Nein.": "Your No could not be saved safely. Please choose No again.",
+  "Beim Start mitzählen": "Count my starts",
+  "So wissen wir ungefähr, wie viele Leute den Launcher mit welcher Version, welchem System und aus welchem Land nutzen. Dafür gehen bei jedem Start Launcher-Version und Betriebssystem an deldown. Aus deiner IP-Adresse bestimmen wir das Land und eine Prüfsumme, die wir nach Mitternacht löschen. Die IP-Adresse speichern wir nicht.": "This tells us roughly how many people use the launcher, with which version and system and from which country. For this, each start sends the launcher version and operating system to deldown. From your IP address we determine the country and a checksum that we delete after midnight. We do not store the IP address.",
+  "Das ist freiwillig. Du kannst dein Ja jederzeit in den Optionen unter Updates zurücknehmen. Wenn du unter 16 bist, wähle bitte Nein.": "This is voluntary. You can take back your yes at any time in Options under Updates. If you are under 16, please choose No.",
+  "Ja, ich bin mindestens 16": "Yes, I am at least 16",
+  "Sendet bei jedem Start Launcher-Version und Betriebssystem an deldown.": "Sends the launcher version and operating system to deldown at each start.",
+  "Ohne eigenen Schlüssel laufen Suchanfragen über api-geffeniuse.deldown.de. Der Dienst sieht deine IP-Adresse, gibt sie aber nicht weiter. Bilder und Dateien kommen direkt von CurseForge. Aus: nur mit eigenem Schlüssel.": "Without a key of your own, search requests go through api-geffeniuse.deldown.de. The service sees your IP address but does not pass it on. Pictures and files come directly from CurseForge. Off: only with your own key.",
+  "Dürfen wir deine Starts zählen?": "May we count your starts?",
+  "Datenschutz": "Privacy",
+  "Nein": "No",
 });
 
 addLocale("en", EN, PATTERNS);

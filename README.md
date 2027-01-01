@@ -2,7 +2,7 @@
 
 # Geffeniuse Launcher (Beta)
 
-Small Minecraft launcher for modpacks. Rust core, Tauri window. No analytics, no trackers, no accounts of its own.
+Small Minecraft launcher for modpacks. Rust core, Tauri window. No ads, no accounts of its own. Counts starts only if you say yes.
 
 **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.** Minecraft is a trademark of Mojang AB / Microsoft.
 
@@ -22,7 +22,7 @@ Data lives in `~/.local/share/geffeniuse`.
 
 ## What the launcher connects to
 
-Only what a feature needs, each time you use it: Microsoft/Xbox/Mojang (sign-in, skin, game files, version list), Modrinth, CurseForge (through `api-geffeniuse.deldown.de` unless you use your own key or switch it off), the loader servers of Fabric, Quilt, Forge and NeoForge, Mojang's launcher feed for version pictures (switchable), and the update server at OVH (Germany). Every one of them sees your IP address.
+Services its features need: Microsoft/Xbox/Mojang (sign-in, skin, game files, version list), Modrinth, CurseForge (through `api-geffeniuse.deldown.de` unless you use your own key or switch it off), the loader servers of Fabric, Quilt, Forge and NeoForge, Mojang's launcher feed for version pictures (switchable), and the update server at OVH (Germany). Apart from that only, if you say yes when asked, `cloud.deldown.de`: each start then sends the launcher version and operating system, so we know roughly how many people use it ([privacy policy](https://geffeniuse.de/launcher-privacy.html), off again in Options under Updates). Every one of them sees your IP address.
 
 ## Discord Rich Presence
 
@@ -38,7 +38,7 @@ Beta. Core features work and are tested, but expect rough edges. Please report b
 
 ## Contributing
 
-Help is welcome, especially **translations**: the launcher speaks German and English so far, and adding a language
+Help is welcome, especially **translations**: the launcher speaks German, English and Brazilian Portuguese so far, and adding a language
 is one file, no Rust needed. See [CONTRIBUTING.md](CONTRIBUTING.md) and the
 [good first issues](https://github.com/deldown/geffeniuse-launcher/labels/good%20first%20issue).
 

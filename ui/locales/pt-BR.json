@@ -148,7 +148,19 @@
   "JVM-Argumente": "Argumentos da JVM",
   "Eigene JVM-Argumente nur für dieses Modpack. Leer lassen, um die allgemeinen aus den Optionen zu nutzen. Die Argumente werden mit Leerzeichen getrennt.": "Argumentos da JVM apenas para este modpack. Deixe vazio para usar os gerais das Opções. Separe os argumentos com espaços.",
   "Fabric API automatisch in neue Modpacks packen": "Adicionar Fabric API automaticamente aos novos modpacks",
-  "Bei Fabric kommt Fabric API dazu, bei Quilt QFAPI. Fast alle Mods brauchen das. Forge und NeoForge bringen es selbst mit.": "O Fabric recebe Fabric API e o Quilt recebe QFAPI. Quase todos os mods precisam dessas APIs. Forge e NeoForge já incluem as próprias."
+  "Bei Fabric kommt Fabric API dazu, bei Quilt QFAPI. Fast alle Mods brauchen das. Forge und NeoForge bringen es selbst mit.": "O Fabric recebe Fabric API e o Quilt recebe QFAPI. Quase todos os mods precisam dessas APIs. Forge e NeoForge já incluem as próprias.",
+  "Dein Ja wurde nicht gespeichert, weil inzwischen Nein gespeichert wurde. Du kannst es in den Optionen ändern.": "Seu sim não foi salvo porque, nesse meio-tempo, foi registrado um Não. Você pode mudar isso nas Opções.",
+  "Deine frühere Antwort ist nicht lesbar. Wähle erst Nein, dann kannst du neu zustimmen.": "Não foi possível ler sua resposta anterior. Escolha Não primeiro; depois você pode aceitar de novo.",
+  "Dein Nein konnte nicht sicher gespeichert werden. Bitte wähle noch einmal Nein.": "Não foi possível salvar seu Não com segurança. Escolha Não mais uma vez.",
+  "Beim Start mitzählen": "Contar minhas inicializações",
+  "So wissen wir ungefähr, wie viele Leute den Launcher mit welcher Version, welchem System und aus welchem Land nutzen. Dafür gehen bei jedem Start Launcher-Version und Betriebssystem an deldown. Aus deiner IP-Adresse bestimmen wir das Land und eine Prüfsumme, die wir nach Mitternacht löschen. Die IP-Adresse speichern wir nicht.": "Assim sabemos aproximadamente quantas pessoas usam o launcher, com qual versão e sistema e de qual país. Para isso, cada inicialização envia a versão do launcher e o sistema operacional à deldown. Do seu endereço IP obtemos o país e uma soma de verificação, que apagamos depois da meia-noite. Não armazenamos o endereço IP.",
+  "Das ist freiwillig. Du kannst dein Ja jederzeit in den Optionen unter Updates zurücknehmen. Wenn du unter 16 bist, wähle bitte Nein.": "É voluntário. Você pode retirar o seu sim a qualquer momento nas Opções, em Atualizações. Se você tem menos de 16 anos, escolha Não.",
+  "Ja, ich bin mindestens 16": "Sim, tenho pelo menos 16 anos",
+  "Sendet bei jedem Start Launcher-Version und Betriebssystem an deldown.": "Envia a versão do launcher e o sistema operacional à deldown a cada inicialização.",
+  "Ohne eigenen Schlüssel laufen Suchanfragen über api-geffeniuse.deldown.de. Der Dienst sieht deine IP-Adresse, gibt sie aber nicht weiter. Bilder und Dateien kommen direkt von CurseForge. Aus: nur mit eigenem Schlüssel.": "Sem uma chave própria, as buscas passam por api-geffeniuse.deldown.de. O serviço vê seu endereço IP, mas não o repassa. Imagens e arquivos vêm diretamente do CurseForge. Desligado: somente com a sua própria chave.",
+  "Dürfen wir deine Starts zählen?": "Podemos contar suas inicializações?",
+  "Datenschutz": "Privacidade",
+  "Nein": "Não"
  },
  "patterns": {
   "^Neue Version (.+)$": "Nova versão: $1",

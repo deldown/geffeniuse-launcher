@@ -36,8 +36,8 @@ node --test tests/*.test.mjs
 - Keep pull requests focused on one thing. Explain *why* in the description.
 - New strings in the UI are written in German in `ui/js`, with the English entry added to `ui/locales/en.js`.
   Other languages pick them up through `node scripts/i18n-missing.mjs <code>`.
-- No analytics, trackers, ads or new network connections without discussing them in an issue first. The launcher
-  only talks to a service when a feature needs it (see README, “What the launcher connects to”).
+- No further analytics, trackers, ads or new network connections without discussing them in an issue first. Apart
+  from the opt-in start count, the launcher only talks to services its features need (see README, “What the launcher connects to”).
 - New dependencies need a short reason in the pull request.
 
 ## Bugs and ideas

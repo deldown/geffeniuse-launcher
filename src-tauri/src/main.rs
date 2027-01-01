@@ -24,6 +24,8 @@ struct App {
     settings: Mutex<Settings>,
     discord: discord::Discord,
     sessions: core::auth::Sessions,
+    /// This run's start has been counted.
+    counted: std::sync::atomic::AtomicBool,
     /// One console buffer per instance.
     logs: std::sync::Mutex<std::collections::HashMap<String, LogBuf>>,
     /// One cancel handle per instance that is preparing or running.
@@ -318,6 +320,7 @@ fn main() {
             dirs,
             discord,
             sessions: Default::default(),
+            counted: Default::default(),
             http: core::http_client(),
             settings: Mutex::new(settings),
             logs: Default::default(),
@@ -364,6 +367,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            usage_consent,
+            set_usage_consent,
+            count_start,
             list_instances,
             minecraft_versions,
             create_instance,

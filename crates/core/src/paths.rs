@@ -31,6 +31,8 @@ impl Dirs {
     pub fn runtimes(&self) -> PathBuf { self.root.join("runtimes") }
     pub fn cache(&self) -> PathBuf { self.root.join("cache") }
     pub fn settings_file(&self) -> PathBuf { self.root.join("settings.json") }
+    pub fn usage_file(&self) -> PathBuf { self.root.join("usage-consent") }
+    pub fn usage_lock(&self, kind: &str) -> PathBuf { self.root.join(format!("usage-consent-{kind}.lock")) }
 
     pub async fn ensure(&self) -> std::io::Result<()> {
         for d in [self.instances(), self.libraries(), self.assets(), self.versions(), self.runtimes(), self.cache()] {

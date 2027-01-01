@@ -85,7 +85,7 @@ async function updateSection() {
   }
   show("Du hast Version " + version + ".", checkBtn());
   const auto = h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: state.settings.auto_update_check !== false, onchange: (e) => saveSettings({ auto_update_check: e.target.checked }) }), h("span", null, "Beim Start automatisch nach Updates suchen"));
-  return h("section", { class: "block" }, h("h2", null, "Updates"), text, row, note, auto);
+  return h("section", { class: "block" }, h("h2", null, "Updates"), text, row, note, auto, ...(state.usage.available ? [usageToggle(), h("div", { class: "row" }, privacyLink())] : []));
 }
 async function viewSettings(v) {
   const s = state.settings;
@@ -153,6 +153,6 @@ async function viewSettings(v) {
         h("p", { class: "small dim" }, "Standardmäßig aus. Ausschalten entfernt die Anzeige. Discord muss lokal laufen; beim Schließen des Launchers endet die Anzeige, auch wenn Minecraft weiterläuft.")),
       h("section", { class: "block" }, h("h2", null, "Quellen"),
         toggle("Modrinth", "modrinth_enabled"), toggle("CurseForge", "curseforge_enabled"),
-        toggle("CurseForge über den deldown-Proxy", "curseforge_proxy", "Ohne eigenen Schlüssel gehen Suchanfragen und deine IP-Adresse über api-geffeniuse.deldown.de zu CurseForge. Aus: nur mit eigenem Schlüssel."),
+        toggle("CurseForge über den deldown-Proxy", "curseforge_proxy", "Ohne eigenen Schlüssel laufen Suchanfragen über api-geffeniuse.deldown.de. Der Dienst sieht deine IP-Adresse, gibt sie aber nicht weiter. Bilder und Dateien kommen direkt von CurseForge. Aus: nur mit eigenem Schlüssel."),
         text("Eigener CurseForge API-Key (optional)", "curseforge_key", "leer lassen"))));
 }
